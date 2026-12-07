@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tec-shell-v2';
+const CACHE_NAME = 'tec-shell-v3';
 
 const SHOULD_SKIP_CACHE = (url) => {
   if (url.pathname.startsWith('/api/')) return true;

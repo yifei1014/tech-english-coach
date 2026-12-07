@@ -34,6 +34,51 @@ function getSyncBadgeInfo(status: SyncStatus): { label: string; cls: string } {
   return { label: '本地模式', cls: 'badge--sync-local' };
 }
 
+function capToastText(text: string, maxLen = 180): string {
+  return text.length > maxLen ? `${text.slice(0, maxLen - 3)}...` : text;
+}
+
+function formatToastMessage(raw: string): string {
+  const trimmed = raw.trim();
+  const jsonStart = trimmed.indexOf('{');
+  const jsonEnd = trimmed.lastIndexOf('}');
+
+  if (jsonStart !== -1 && jsonEnd > jsonStart) {
+    const candidate = trimmed.slice(jsonStart, jsonEnd + 1);
+    try {
+      const parsed = JSON.parse(candidate) as {
+        error?: { code?: number | string; status?: string; message?: string } | string;
+        code?: number | string;
+        status?: string;
+        message?: string;
+      };
+
+      const errObj =
+        parsed && typeof parsed.error === 'object' && parsed.error !== null
+          ? parsed.error
+          : parsed;
+
+      const code = errObj?.code ?? errObj?.status;
+      const rawMessage =
+        typeof parsed?.error === 'string'
+          ? parsed.error
+          : typeof errObj?.message === 'string'
+            ? errObj.message
+            : '';
+
+      if (rawMessage) {
+        const cleanMessage = rawMessage.replace(/\s+/g, ' ').trim();
+        const codeLabel = code !== undefined && code !== '' ? ` (${String(code)})` : '';
+        return capToastText(`Gemini API 错误${codeLabel}: ${cleanMessage}`);
+      }
+    } catch {
+      // Fall through to plain-text capping if JSON parsing fails
+    }
+  }
+
+  return capToastText(trimmed);
+}
+
 class CoachApp {
   private root: HTMLElement;
   private activeTab: AppTab = 'practice';
@@ -125,6 +170,13 @@ class CoachApp {
     this.shellEl = this.root.querySelector('#app-shell');
     this.mainEl = this.root.querySelector('#main-content');
     this.toastEl = this.root.querySelector('#app-toast');
+    this.toastEl?.addEventListener('click', () => {
+      this.toastEl?.classList.remove('is-visible');
+      if (this.toastTimeoutId !== null) {
+        window.clearTimeout(this.toastTimeoutId);
+        this.toastTimeoutId = null;
+      }
+    });
     this.stagePillEl = this.root.querySelector('#topbar-stage-pill');
     this.syncBadgeEl = this.root.querySelector('#topbar-sync-badge');
     this.modeBadgeEl = this.root.querySelector('#topbar-mode-badge');
@@ -248,8 +300,12 @@ class CoachApp {
 
   private showToast(message: string): void {
     if (!this.toastEl) return;
-    this.toastEl.textContent = message;
+    const formatted = formatToastMessage(message);
+    this.toastEl.textContent = formatted;
     this.toastEl.classList.add('is-visible');
+
+    const isError = /错误|失败|404|403|401|异常|error|not_found/i.test(`${message}\n${formatted}`);
+    const durationMs = isError ? 4500 : 2800;
 
     if (this.toastTimeoutId !== null) {
       window.clearTimeout(this.toastTimeoutId);
@@ -257,7 +313,7 @@ class CoachApp {
     this.toastTimeoutId = window.setTimeout(() => {
       this.toastEl?.classList.remove('is-visible');
       this.toastTimeoutId = null;
-    }, 2800);
+    }, durationMs);
   }
 
   private registerServiceWorker(): void {

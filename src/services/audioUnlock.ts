@@ -206,3 +206,85 @@ export async function playPcm24kBase64(
     }
   });
 }
+
+export async function playAudioBase64(
+  base64Data: string,
+  mimeType?: string
+): Promise<void> {
+  if (!base64Data) return;
+
+  if (mimeType && /wav|mpeg|mp3|ogg|mp4|webm|aac|flac/i.test(mimeType)) {
+    stopActiveTtsPlayback();
+
+    const binary = atob(base64Data);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    if (bytes.length === 0) return;
+
+    const ctx = getSharedAudioContext();
+    if (ctx.state !== 'running') {
+      await ctx.resume().catch(() => {});
+    }
+
+    const audioBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
+
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const source = ctx.createBufferSource();
+      source.buffer = audioBuffer;
+
+      const gainNode = ctx.createGain();
+      gainNode.gain.value = 1.35;
+
+      const finish = () => {
+        if (!settled) {
+          settled = true;
+          if (activeTtsSource === source) {
+            activeTtsSource = null;
+          }
+          if (activeTtsResolve === finish) {
+            activeTtsResolve = null;
+          }
+          resolve();
+        }
+      };
+
+      source.connect(gainNode);
+      gainNode.connect(ctx.destination);
+
+      stopActiveTtsPlayback();
+      activeTtsSource = source;
+      activeTtsResolve = finish;
+
+      source.onended = () => {
+        try {
+          source.disconnect();
+          gainNode.disconnect();
+        } catch {
+          // Ignore disconnect error
+        }
+        finish();
+      };
+
+      try {
+        source.start(0);
+      } catch {
+        finish();
+      }
+    });
+  }
+
+  let parsedRate = 24000;
+  if (mimeType) {
+    const match = mimeType.match(/rate=(\d+)/i);
+    if (match) {
+      const rate = Number.parseInt(match[1], 10);
+      if (Number.isFinite(rate) && rate >= 8000 && rate <= 96000) {
+        parsedRate = rate;
+      }
+    }
+  }
+  return playPcm24kBase64(base64Data, parsedRate);
+}

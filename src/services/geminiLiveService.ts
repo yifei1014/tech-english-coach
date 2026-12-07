@@ -1,4 +1,5 @@
 import {
+  Behavior,
   GoogleGenAI,
   Modality,
   Type,
@@ -22,19 +23,18 @@ import { geminiTextService } from './geminiTextService';
 import { storageService } from './storageService';
 
 const LIVE_PREFERRED_PREFIXES = [
+  'gemini-4-live',
+  'gemini-3.8-live',
+  'gemini-3.1-flash-live',
   'gemini-2.5-flash-native-audio',
   'gemini-live-2.5-flash',
-  'gemini-3.1-flash-live',
-  'gemini-3.8-live',
-  'gemini-2.0-flash-live',
 ];
 
 const LIVE_FALLBACK_MODELS = [
-  'gemini-2.5-flash-native-audio-preview-12-2025',
-  'gemini-live-2.5-flash-preview',
-  'gemini-3.1-flash-live-preview',
+  'gemini-4-live',
   'gemini-3.8-live',
-  'gemini-2.0-flash-live-001',
+  'gemini-3.1-flash-live-preview',
+  'gemini-2.5-flash-native-audio-preview-12-2025',
 ];
 
 const discoveredLiveModelsCache = new Map<string, string[]>();
@@ -42,6 +42,9 @@ const discoveredLiveModelsCache = new Map<string, string[]>();
 function rankLiveModels(models: string[]): string[] {
   const unique = Array.from(new Set(models.filter(Boolean)));
   return unique.sort((a, b) => {
+    const extA = a.includes('extended-thinking') ? 1 : 0;
+    const extB = b.includes('extended-thinking') ? 1 : 0;
+    if (extA !== extB) return extA - extB;
     const idxA = LIVE_PREFERRED_PREFIXES.findIndex((p) => a.startsWith(p));
     const idxB = LIVE_PREFERRED_PREFIXES.findIndex((p) => b.startsWith(p));
     const rankA = idxA === -1 ? 999 : idxA;
@@ -71,7 +74,11 @@ async function discoverLiveModels(apiKey: string): Promise<string[]> {
     };
     const discovered = rankLiveModels(
       (data.models || [])
-        .filter((m) => m.supportedGenerationMethods?.includes('bidiGenerateContent'))
+        .filter(
+          (m) =>
+            m.supportedGenerationMethods?.includes('bidiGenerateContent') &&
+            !/(transcribe|translate)/i.test(m.name)
+        )
         .map((m) => m.name.replace(/^models\//, ''))
     );
     if (discovered.length > 0) {
@@ -140,6 +147,7 @@ const LIVE_TOOLS: Array<{ functionDeclarations: FunctionDeclaration[] }> = [
     functionDeclarations: [
       {
         name: 'record_mistake',
+        behavior: Behavior.NON_BLOCKING,
         description:
           'Silently record a Chinglish or non-idiomatic tech phrase the learner said and its Silicon Valley upgrade.',
         parameters: {
@@ -167,6 +175,7 @@ const LIVE_TOOLS: Array<{ functionDeclarations: FunctionDeclaration[] }> = [
       },
       {
         name: 'save_phrase',
+        behavior: Behavior.NON_BLOCKING,
         description:
           'Silently save a high-value Silicon Valley tech phrase to the learner phrasebook.',
         parameters: {
@@ -249,6 +258,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
 
   private active = false;
   private demoMode = false;
+  private httpVoiceFallback = false;
   private muted = false;
   private startedAt = 0;
   private turnsCount = 0;
@@ -261,15 +271,110 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
   private processorNode: ScriptProcessorNode | null = null;
   private silentGainNode: GainNode | null = null;
   private micSendAllowedAt = 0;
+  private userSpeaking = false;
+  private lastSpeechAt = 0;
 
   private activeSources = new Set<AudioBufferSourceNode>();
   private nextPlayTime = 0;
   private coachAudioLevel = 0;
   private coachOutputBuffer = '';
+  private receivedCoachOutput = false;
+  private greetingNudgeTimer: ReturnType<typeof setTimeout> | null = null;
 
   private speechRec: SpeechRecognitionLike | null = null;
+  private coachSpeaking = false;
   private demoLevelTimer: ReturnType<typeof setInterval> | null = null;
   private demoQueue: Promise<void> = Promise.resolve();
+
+  private clearGreetingNudgeTimer(): void {
+    if (this.greetingNudgeTimer !== null) {
+      clearTimeout(this.greetingNudgeTimer);
+      this.greetingNudgeTimer = null;
+    }
+  }
+
+  private pauseSpeechRecognition(): void {
+    this.coachSpeaking = true;
+    if (this.speechRec) {
+      try {
+        this.speechRec.stop();
+      } catch {
+        // Ignore stop errors if recognition is not active
+      }
+    }
+  }
+
+  private resumeSpeechRecognition(): void {
+    this.coachSpeaking = false;
+    if (
+      this.active &&
+      !this.muted &&
+      (this.demoMode || this.httpVoiceFallback) &&
+      this.speechRec
+    ) {
+      try {
+        this.speechRec.start();
+      } catch {
+        // Ignore restart errors if already started
+      }
+    }
+  }
+
+  private attachSpeechRecognition(): void {
+    if (typeof window === 'undefined' || !this.active) return;
+
+    const SR =
+      (window as unknown as { SpeechRecognition?: new () => SpeechRecognitionLike }).SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: new () => SpeechRecognitionLike })
+        .webkitSpeechRecognition;
+
+    if (!SR) return;
+
+    try {
+      const rec = new SR();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = 'en-US';
+      rec.onresult = (ev) => {
+        if (!this.active || this.muted || this.coachSpeaking) return;
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const res = ev.results[i];
+          const text = res[0]?.transcript?.trim();
+          if (!text) continue;
+          if (res.isFinal) {
+            this.sendTextInCall(text);
+          } else {
+            this.events?.onTranscript('user', text, false);
+            this.events?.onAudioLevel(0.45, 0);
+          }
+        }
+      };
+      rec.onerror = () => {
+        // Silent fallback to in-call text input
+      };
+      rec.onend = () => {
+        if (
+          this.active &&
+          (this.demoMode || this.httpVoiceFallback) &&
+          this.speechRec === rec &&
+          !this.coachSpeaking &&
+          !this.muted
+        ) {
+          try {
+            rec.start();
+          } catch {
+            // ignore restart errors
+          }
+        }
+      };
+      this.speechRec = rec;
+      if (!this.muted && !this.coachSpeaking) {
+        rec.start();
+      }
+    } catch {
+      // Browser denied speech recognition; in-call text still works
+    }
+  }
 
   private clearPlaybackQueue(): void {
     for (const source of this.activeSources) {
@@ -460,6 +565,8 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     if (sc.modelTurn?.parts) {
       for (const part of sc.modelTurn.parts) {
         if (part.inlineData?.data) {
+          this.receivedCoachOutput = true;
+          this.clearGreetingNudgeTimer();
           this.scheduleCoachPcmChunk(part.inlineData.data, part.inlineData.mimeType);
         }
       }
@@ -467,6 +574,8 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
 
     const outText = sc.outputTranscription?.text;
     if (outText) {
+      this.receivedCoachOutput = true;
+      this.clearGreetingNudgeTimer();
       this.coachOutputBuffer += outText;
       this.events?.onTranscript('coach', this.coachOutputBuffer, Boolean(sc.turnComplete));
     }
@@ -509,14 +618,15 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
 
     const actualRate = ctx.sampleRate;
     processor.onaudioprocess = (ev) => {
-      if (!this.active || this.demoMode) return;
+      if (!this.active || this.demoMode || this.httpVoiceFallback) return;
       const inputData = ev.inputBuffer.getChannelData(0);
       if (this.muted) {
         this.events?.onAudioLevel(0, this.coachAudioLevel);
         return;
       }
       const { base64, rms } = float32To16kPcmBase64(inputData, actualRate);
-      const canSendMic = Date.now() >= this.micSendAllowedAt;
+      const now = Date.now();
+      const canSendMic = now >= this.micSendAllowedAt;
       this.events?.onAudioLevel(canSendMic ? rms : 0, this.coachAudioLevel);
 
       if (this.session && canSendMic) {
@@ -529,6 +639,18 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
           });
         } catch {
           // Ignore transient send errors while closing
+        }
+
+        if (rms > 0.035) {
+          this.userSpeaking = true;
+          this.lastSpeechAt = now;
+        } else if (this.userSpeaking && now - this.lastSpeechAt > 1100) {
+          this.userSpeaking = false;
+          try {
+            this.session.sendRealtimeInput({ audioStreamEnd: true });
+          } catch {
+            // Ignore transient send errors while closing
+          }
         }
       }
     };
@@ -545,86 +667,130 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     apiKey: string,
     candidateModels: string[],
     scenario: PracticeScenario,
-    brain: BrainState
-  ): Promise<Session> {
+    brain: BrainState,
+    discoveredSet?: Set<string>
+  ): Promise<{ session: Session; model: string }> {
     const ai = new GoogleGenAI({ apiKey });
     const voiceName = storageService.getConfig().voiceName || 'Aoede';
     const systemInstruction = buildLiveSystemInstruction(scenario, brain);
 
+    const filteredCandidates = Array.from(
+      new Set(
+        candidateModels.filter(
+          (m) => Boolean(m) && (!/^gemini-2\.0/i.test(m) || Boolean(discoveredSet?.has(m)))
+        )
+      )
+    );
+
+    const isAuthOrNotFoundError = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+      return (
+        msg.includes('401') ||
+        msg.includes('403') ||
+        msg.includes('api key') ||
+        msg.includes('404') ||
+        msg.includes('not_found') ||
+        msg.includes('not found') ||
+        msg.includes('no longer available')
+      );
+    };
+
+    const isAuthError = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+      return msg.includes('401') || msg.includes('403') || msg.includes('api key');
+    };
+
+    const attemptConnect = async (model: string, withTools: boolean): Promise<Session> => {
+      let isSettingUp = true;
+      const bufferedMessages: LiveServerMessage[] = [];
+
+      const connectedSession = await ai.live.connect({
+        model,
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName,
+              },
+            },
+          },
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          systemInstruction,
+          tools: withTools ? LIVE_TOOLS : undefined,
+        },
+        callbacks: {
+          onopen: () => {
+            // @google/genai awaits setupComplete internally
+          },
+          onmessage: (msg) => {
+            if (isSettingUp) {
+              bufferedMessages.push(msg);
+            } else {
+              this.handleServerMessage(msg);
+            }
+          },
+          onerror: (err) => {
+            const errMsg = err?.message || `Live WebSocket error on ${model}`;
+            if (!isSettingUp && this.active && !this.httpVoiceFallback) {
+              this.events?.onError(errMsg);
+              this.events?.onStateChange('error', errMsg);
+            }
+          },
+          onclose: (ev) => {
+            if (!isSettingUp && this.active && !this.httpVoiceFallback) {
+              this.events?.onStateChange('idle', ev?.reason || 'Call ended by server');
+            }
+          },
+        },
+      });
+
+      if (!this.active) {
+        try {
+          connectedSession.close();
+        } catch {
+          // ignore
+        }
+        throw new Error('Call cancelled');
+      }
+
+      this.session = connectedSession;
+      isSettingUp = false;
+
+      for (const buffered of bufferedMessages) {
+        this.handleServerMessage(buffered);
+      }
+
+      storageService.saveConfig({ preferredLiveModel: model });
+      return connectedSession;
+    };
+
     let lastError: unknown = null;
 
-    for (const model of candidateModels) {
+    for (const model of filteredCandidates) {
       if (!this.active) {
         throw new Error('Call cancelled');
       }
 
-      let isSettingUp = true;
-      const bufferedMessages: LiveServerMessage[] = [];
-
       try {
-        const connectedSession = await ai.live.connect({
-          model,
-          config: {
-            responseModalities: [Modality.AUDIO],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: {
-                  voiceName,
-                },
-              },
-            },
-            inputAudioTranscription: {},
-            outputAudioTranscription: {},
-            systemInstruction,
-            tools: LIVE_TOOLS,
-          },
-          callbacks: {
-            onopen: () => {
-              // @google/genai awaits setupComplete internally
-            },
-            onmessage: (msg) => {
-              if (isSettingUp) {
-                bufferedMessages.push(msg);
-              } else {
-                this.handleServerMessage(msg);
-              }
-            },
-            onerror: (err) => {
-              const errMsg = err?.message || `Live WebSocket error on ${model}`;
-              if (!isSettingUp && this.active) {
-                this.events?.onError(errMsg);
-                this.events?.onStateChange('error', errMsg);
-              }
-            },
-            onclose: (ev) => {
-              if (!isSettingUp && this.active) {
-                this.events?.onStateChange('idle', ev?.reason || 'Call ended by server');
-              }
-            },
-          },
-        });
-
-        if (!this.active) {
-          try {
-            connectedSession.close();
-          } catch {
-            // ignore
-          }
-          throw new Error('Call cancelled');
-        }
-
-        this.session = connectedSession;
-        isSettingUp = false;
-
-        for (const buffered of bufferedMessages) {
-          this.handleServerMessage(buffered);
-        }
-
-        storageService.saveConfig({ preferredLiveModel: model });
-        return connectedSession;
+        const session = await attemptConnect(model, true);
+        return { session, model };
       } catch (err) {
         lastError = err;
-        // Try next candidate model
+        if (!this.active) throw err;
+        if (isAuthError(err)) throw err;
+
+        if (!isAuthOrNotFoundError(err)) {
+          try {
+            const session = await attemptConnect(model, false);
+            return { session, model };
+          } catch (retryErr) {
+            lastError = retryErr;
+            if (!this.active) throw retryErr;
+            if (isAuthError(retryErr)) throw retryErr;
+          }
+        }
       }
     }
 
@@ -653,68 +819,72 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     events.onTranscript('coach', starter.content, true);
     events.onStateChange('speaking');
 
-    // Simulate subtle audio wave while TTS speaks
+    this.pauseSpeechRecognition();
     this.demoLevelTimer = setInterval(() => {
       if (!this.active) return;
       const pulse = 0.25 + Math.random() * 0.45;
       events.onAudioLevel(0, pulse);
     }, 140);
 
-    await geminiTextService.speakText(starter.content);
-    if (this.demoLevelTimer) {
-      clearInterval(this.demoLevelTimer);
-      this.demoLevelTimer = null;
+    try {
+      await geminiTextService.speakText(starter.content);
+    } finally {
+      if (this.demoLevelTimer) {
+        clearInterval(this.demoLevelTimer);
+        this.demoLevelTimer = null;
+      }
+      this.coachSpeaking = false;
     }
+
     if (!this.active) return;
     events.onAudioLevel(0, 0);
     events.onStateChange('listening');
+    this.attachSpeechRecognition();
+  }
 
-    // Attach browser SpeechRecognition if available for hands-free demo voice
-    if (typeof window !== 'undefined') {
-      const SR =
-        (window as unknown as { SpeechRecognition?: new () => SpeechRecognitionLike }).SpeechRecognition ||
-        (window as unknown as { webkitSpeechRecognition?: new () => SpeechRecognitionLike })
-          .webkitSpeechRecognition;
+  private async startHttpVoiceCall(
+    scenario: PracticeScenario,
+    brain: BrainState,
+    events: LiveCallEvents
+  ): Promise<void> {
+    this.httpVoiceFallback = true;
+    playConnectChime();
+    events.onStateChange('connected', 'Gemini 3.8 稳定语音通道');
+    events.onAutoMemoryEvent({
+      type: 'stage_note',
+      title: '已切换为稳定语音通道',
+      detail: '实时直连受限，已自动启用 Gemini 3.8 语音对话模式（支持开口对话与打字）。',
+    });
 
-      if (SR) {
-        try {
-          const rec = new SR();
-          rec.continuous = true;
-          rec.interimResults = true;
-          rec.lang = 'en-US';
-          rec.onresult = (ev) => {
-            if (!this.active || this.muted) return;
-            for (let i = ev.resultIndex; i < ev.results.length; i++) {
-              const res = ev.results[i];
-              const text = res[0]?.transcript?.trim();
-              if (!text) continue;
-              if (res.isFinal) {
-                this.sendTextInCall(text);
-              } else {
-                this.events?.onTranscript('user', text, false);
-                this.events?.onAudioLevel(0.45, 0);
-              }
-            }
-          };
-          rec.onerror = () => {
-            // Silent fallback to in-call text input
-          };
-          rec.onend = () => {
-            if (this.active && this.demoMode && this.speechRec) {
-              try {
-                this.speechRec.start();
-              } catch {
-                // ignore restart errors
-              }
-            }
-          };
-          rec.start();
-          this.speechRec = rec;
-        } catch {
-          // Browser denied speech recognition; in-call text still works
-        }
+    const starter = await geminiTextService.generateScenarioStarter(scenario, brain);
+    if (!this.active) return;
+
+    this.transcriptLines.push(`Coach: ${starter.content}`);
+    this.turnsCount += 1;
+    events.onTranscript('coach', starter.content, true);
+    events.onStateChange('speaking');
+
+    this.pauseSpeechRecognition();
+    this.demoLevelTimer = setInterval(() => {
+      if (!this.active) return;
+      const pulse = 0.25 + Math.random() * 0.45;
+      events.onAudioLevel(0, pulse);
+    }, 140);
+
+    try {
+      await geminiTextService.speakText(starter.content);
+    } finally {
+      if (this.demoLevelTimer) {
+        clearInterval(this.demoLevelTimer);
+        this.demoLevelTimer = null;
       }
+      this.coachSpeaking = false;
     }
+
+    if (!this.active) return;
+    events.onAudioLevel(0, 0);
+    events.onStateChange('listening');
+    this.attachSpeechRecognition();
   }
 
   async startCall(params: {
@@ -731,6 +901,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
 
     this.active = true;
     this.demoMode = false;
+    this.httpVoiceFallback = false;
     this.muted = false;
     this.startedAt = Date.now();
     this.turnsCount = 0;
@@ -738,6 +909,11 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     this.phrasesSaved = 0;
     this.transcriptLines = [];
     this.coachOutputBuffer = '';
+    this.receivedCoachOutput = false;
+    this.userSpeaking = false;
+    this.lastSpeechAt = 0;
+    this.coachSpeaking = false;
+    this.clearGreetingNudgeTimer();
     this.events = params.events;
     this.scenario = params.scenario;
     this.brainSnapshot = params.brain;
@@ -759,6 +935,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
         discoverLiveModels(apiKey),
       ]);
 
+      const discoveredSet = new Set(discoveredModels);
       const candidates = Array.from(
         new Set(
           [
@@ -769,12 +946,14 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
         )
       );
 
-      this.session = await this.connectWithFallback(
+      const connected = await this.connectWithFallback(
         apiKey,
         candidates,
         params.scenario,
-        params.brain
+        params.brain,
+        discoveredSet
       );
+      this.session = connected.session;
 
       if (!this.active) {
         this.session.close();
@@ -782,37 +961,77 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
         return;
       }
 
-      params.events.onStateChange('connected');
+      params.events.onStateChange('connected', `已连接 ${connected.model}`);
       playConnectChime();
 
-      // Prompt coach to deliver immediate opening line
+      const greetingPrompt = `Hi Coach! Let's start the "${params.scenario}" voice practice now. Please greet me and ask the first prompt.`;
       try {
-        this.session.sendClientContent({
-          turns: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: `Hi Coach! Let's start the "${params.scenario}" voice practice now. Please greet me and ask the first prompt.`,
-                },
-              ],
-            },
-          ],
-          turnComplete: true,
-        });
+        this.session.sendRealtimeInput({ text: greetingPrompt });
       } catch {
-        // Ignore if session already processing
+        try {
+          this.session.sendClientContent({
+            turns: [
+              {
+                role: 'user',
+                parts: [{ text: greetingPrompt }],
+              },
+            ],
+            turnComplete: true,
+          });
+        } catch {
+          // Ignore if session already processing
+        }
       }
+
+      this.greetingNudgeTimer = setTimeout(() => {
+        this.greetingNudgeTimer = null;
+        if (
+          !this.receivedCoachOutput &&
+          this.active &&
+          this.session &&
+          !this.httpVoiceFallback &&
+          !this.demoMode
+        ) {
+          try {
+            this.session.sendClientContent({
+              turns: [{ role: 'user', parts: [{ text: 'Hello Coach, please greet me.' }] }],
+              turnComplete: true,
+            });
+          } catch {
+            try {
+              this.session.sendRealtimeInput({ text: 'Hello Coach, please greet me.' });
+            } catch {
+              // Ignore nudge send errors
+            }
+          }
+        }
+      }, 5500);
 
       // Gate microphone PCM streaming for 800ms after opening prompt so initial mic pop doesn't trigger VAD interrupt
       this.micSendAllowedAt = Date.now() + 800;
       params.events.onStateChange('listening');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to connect Gemini Live voice call';
-      params.events.onError(msg);
-      params.events.onStateChange('error', msg);
+      if (!this.active) {
+        await this.cleanupResources();
+        return;
+      }
       await this.cleanupResources();
-      this.active = false;
+      this.httpVoiceFallback = true;
+      try {
+        await this.startHttpVoiceCall(params.scenario, params.brain, params.events);
+      } catch (fallbackErr) {
+        const msg =
+          fallbackErr instanceof Error
+            ? fallbackErr.message
+            : err instanceof Error
+              ? err.message
+              : 'Failed to connect Gemini Live voice call';
+        params.events.onError(msg);
+        params.events.onStateChange('error', msg);
+        await this.cleanupResources();
+        this.active = false;
+        this.httpVoiceFallback = false;
+      }
     }
   }
 
@@ -823,7 +1042,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     this.events?.onTranscript('user', clean, true);
     this.transcriptLines.push(`User: ${clean}`);
 
-    if (!this.demoMode && this.session) {
+    if (!this.demoMode && !this.httpVoiceFallback && this.session) {
       try {
         this.session.sendClientContent({
           turns: [{ role: 'user', parts: [{ text: clean }] }],
@@ -835,64 +1054,84 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
       return;
     }
 
-    if (this.demoMode) {
+    if (this.demoMode || this.httpVoiceFallback) {
       this.demoQueue = this.demoQueue.then(async () => {
         if (!this.active) return;
-        const latestBrain = this.brainSnapshot || storageService.getBrain();
-        const prevMistakes = latestBrain.mistakes.length;
-        const prevPhrases = latestBrain.phrasebook.length;
+        try {
+          const latestBrain = this.brainSnapshot || storageService.getBrain();
+          const prevMistakes = latestBrain.mistakes.length;
+          const prevPhrases = latestBrain.phrasebook.length;
 
-        const res = await geminiTextService.sendCoachTurn({
-          scenario: this.scenario,
-          userText: clean,
-          brain: latestBrain,
-        });
+          const res = await geminiTextService.sendCoachTurn({
+            scenario: this.scenario,
+            userText: clean,
+            brain: latestBrain,
+          });
+          if (!this.active) return;
 
-        const updatedBrain = storageService.getBrain();
-        this.brainSnapshot = updatedBrain;
+          const updatedBrain = storageService.getBrain();
+          this.brainSnapshot = updatedBrain;
 
-        const addedMistakes = Math.max(
-          res.coachMessage.feedback?.upgrades.length || 0,
-          updatedBrain.mistakes.length - prevMistakes
-        );
-        if (addedMistakes > 0) {
-          this.mistakesLogged += addedMistakes;
-          const top = res.coachMessage.feedback?.upgrades[0];
-          if (top) {
+          const addedMistakes = Math.max(
+            res.coachMessage.feedback?.upgrades.length || 0,
+            updatedBrain.mistakes.length - prevMistakes
+          );
+          if (addedMistakes > 0) {
+            this.mistakesLogged += addedMistakes;
+            const top = res.coachMessage.feedback?.upgrades[0];
+            if (top) {
+              this.events?.onAutoMemoryEvent({
+                type: 'mistake',
+                title: `已记录表达升级：${top.patternTag}`,
+                detail: `${top.original} → ${top.upgraded}`,
+              });
+            }
+          }
+          if (
+            res.coachMessage.feedback?.takeawayPhrase?.phrase &&
+            updatedBrain.phrasebook.length >= prevPhrases
+          ) {
+            this.phrasesSaved += 1;
             this.events?.onAutoMemoryEvent({
-              type: 'mistake',
-              title: `已记录表达升级：${top.patternTag}`,
-              detail: `${top.original} → ${top.upgraded}`,
+              type: 'phrase',
+              title: `已存入句库：${res.coachMessage.feedback.takeawayPhrase.phrase}`,
+              detail: res.coachMessage.feedback.takeawayPhrase.meaning,
             });
           }
-        }
-        if (
-          res.coachMessage.feedback?.takeawayPhrase?.phrase &&
-          updatedBrain.phrasebook.length >= prevPhrases
-        ) {
-          this.phrasesSaved += 1;
-          this.events?.onAutoMemoryEvent({
-            type: 'phrase',
-            title: `已存入句库：${res.coachMessage.feedback.takeawayPhrase.phrase}`,
-            detail: res.coachMessage.feedback.takeawayPhrase.meaning,
-          });
-        }
 
-        this.turnsCount += 1;
-        this.transcriptLines.push(`Coach: ${res.coachMessage.content}`);
-        this.events?.onTranscript('coach', res.coachMessage.content, true);
-        this.events?.onStateChange('speaking');
+          this.turnsCount += 1;
+          this.transcriptLines.push(`Coach: ${res.coachMessage.content}`);
+          this.events?.onTranscript('coach', res.coachMessage.content, true);
+          this.events?.onStateChange('speaking');
 
-        const waveTimer = setInterval(() => {
-          if (!this.active) return;
-          this.events?.onAudioLevel(0, 0.25 + Math.random() * 0.45);
-        }, 140);
-        await geminiTextService.speakText(res.coachMessage.content);
-        clearInterval(waveTimer);
+          this.pauseSpeechRecognition();
+          const waveTimer = setInterval(() => {
+            if (!this.active) return;
+            this.events?.onAudioLevel(0, 0.25 + Math.random() * 0.45);
+          }, 140);
+          try {
+            await geminiTextService.speakText(res.coachMessage.content);
+          } finally {
+            clearInterval(waveTimer);
+          }
 
-        if (this.active) {
-          this.events?.onAudioLevel(0, 0);
-          this.events?.onStateChange('listening');
+          if (this.active) {
+            this.events?.onAudioLevel(0, 0);
+            this.events?.onStateChange('listening');
+            this.resumeSpeechRecognition();
+          } else {
+            this.coachSpeaking = false;
+          }
+        } catch (err) {
+          this.coachSpeaking = false;
+          if (this.active) {
+            this.events?.onError(
+              err instanceof Error ? err.message : 'Failed to generate coach response'
+            );
+            this.events?.onAudioLevel(0, 0);
+            this.events?.onStateChange('listening');
+            this.resumeSpeechRecognition();
+          }
         }
       });
     }
@@ -905,6 +1144,27 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
         track.enabled = !muted;
       }
     }
+    if (muted && this.userSpeaking) {
+      this.userSpeaking = false;
+      try {
+        this.session?.sendRealtimeInput({ audioStreamEnd: true });
+      } catch {
+        // Ignore transient send errors
+      }
+    }
+    if (this.demoMode || this.httpVoiceFallback) {
+      if (muted) {
+        if (this.speechRec) {
+          try {
+            this.speechRec.stop();
+          } catch {
+            // ignore
+          }
+        }
+      } else if (!this.coachSpeaking) {
+        this.resumeSpeechRecognition();
+      }
+    }
   }
 
   isMuted(): boolean {
@@ -913,6 +1173,11 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
 
   private async cleanupResources(): Promise<void> {
     this.micSendAllowedAt = 0;
+    this.userSpeaking = false;
+    this.lastSpeechAt = 0;
+    this.receivedCoachOutput = false;
+    this.coachSpeaking = false;
+    this.clearGreetingNudgeTimer();
     this.clearPlaybackQueue();
 
     if (this.demoLevelTimer) {
@@ -930,7 +1195,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
       this.speechRec = null;
     }
 
-    if (this.demoMode) {
+    if (this.demoMode || this.httpVoiceFallback) {
       geminiTextService.stopSpeaking();
     }
 
@@ -1008,6 +1273,8 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     const wasActive = this.active;
     this.active = false;
     await this.cleanupResources();
+    this.demoMode = false;
+    this.httpVoiceFallback = false;
     this.events?.onAudioLevel(0, 0);
     this.events?.onStateChange('idle');
     this.events = null;

@@ -17,14 +17,40 @@ const DEFAULT_GITHUB_REPO = 'yifei1014/tech-english-coach-brain';
 
 const DEFAULT_CONFIG: AppConfig = {
   geminiApiKey: '',
-  preferredTextModel: 'gemini-2.5-flash',
-  preferredLiveModel: 'gemini-2.5-flash-native-audio-preview-12-2025',
+  preferredTextModel: 'gemini-3.8-flash',
+  preferredLiveModel: 'gemini-4-live',
   voiceName: 'Aoede',
   githubToken: '',
   githubRepo: DEFAULT_GITHUB_REPO,
   gistId: '',
   showLiveSubtitles: true,
 };
+
+function sanitizeTextModel(model?: string): string {
+  const trimmed = (model || '').trim();
+  if (
+    !trimmed ||
+    /^gemini-(1\.|2\.0|2\.5-flash($|-lite)|2\.5-pro)/i.test(trimmed) ||
+    /embedding|tts|transcribe|translate|live|imagen|veo|banana|genie|cyber|aqa|robotics/i.test(
+      trimmed
+    )
+  ) {
+    return 'gemini-3.8-flash';
+  }
+  return trimmed;
+}
+
+function sanitizeLiveModel(model?: string): string {
+  const trimmed = (model || '').trim();
+  if (
+    !trimmed ||
+    /^gemini-(2\.0|2\.5|live-2\.5)/i.test(trimmed) ||
+    /transcribe|translate/i.test(trimmed)
+  ) {
+    return 'gemini-4-live';
+  }
+  return trimmed;
+}
 
 function createInitialBrainState(): BrainState {
   const now = new Date().toISOString();
@@ -301,6 +327,8 @@ class StorageServiceImpl implements IStorageService {
       return {
         ...DEFAULT_CONFIG,
         ...parsed,
+        preferredTextModel: sanitizeTextModel(parsed.preferredTextModel),
+        preferredLiveModel: sanitizeLiveModel(parsed.preferredLiveModel),
         githubRepo:
           typeof parsed.githubRepo === 'string' && parsed.githubRepo.trim()
             ? parsed.githubRepo.trim()
@@ -876,7 +904,10 @@ class StorageServiceImpl implements IStorageService {
     ) {
       this.repoFileSha = null;
     }
-    this.config = { ...this.config, ...partial };
+    const merged: AppConfig = { ...this.config, ...partial };
+    merged.preferredTextModel = sanitizeTextModel(merged.preferredTextModel);
+    merged.preferredLiveModel = sanitizeLiveModel(merged.preferredLiveModel);
+    this.config = merged;
     this.saveConfigToStorage(this.config);
     return this.getConfig();
   }

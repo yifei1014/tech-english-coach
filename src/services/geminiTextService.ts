@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type {
   BrainState,
   ChatMessage,
@@ -10,25 +10,37 @@ import type {
   PracticeScenario,
 } from '../types';
 import {
-  playPcm24kBase64,
+  playAudioBase64,
   stopActiveTtsPlayback,
   unlockMobileAudio,
 } from './audioUnlock';
 import { storageService } from './storageService';
 
 const PREFERRED_TEXT_ORDER = [
-  'gemini-2.5-flash',
+  'gemini-3.8-flash',
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3.1-flash-lite',
+  'gemini-4-neon',
   'gemini-3-flash-preview',
-  'gemini-2.5-pro',
-  'gemini-2.0-flash',
 ];
 
 const PREFERRED_LIVE_ORDER = [
+  'gemini-4-live',
   'gemini-3.8-live',
   'gemini-3.1-flash-live-preview',
   'gemini-2.5-flash-native-audio-preview-12-2025',
-  'gemini-2.0-flash-live-001',
 ];
+
+const PREFERRED_TTS_ORDER = [
+  'gemini-3.8-flash-lite-tts',
+  'gemini-3.8-flash-tts',
+  'gemini-3.1-flash-tts-preview',
+  'gemini-2.5-flash-preview-tts',
+];
+
+const discoveredTextModelsCache = new Map<string, string[]>();
 
 const STAGE_DESCRIPTIONS: Record<number, string> = {
   1: 'Stage 1 — 去中式化与流利骨架 (Replace literal Chinglish with natural tech verbs; answer smoothly in 3–5 sentences).',
@@ -63,12 +75,85 @@ function normalizeAudioMimeType(mime: string | undefined): string {
   return 'audio/webm';
 }
 
+function rankTextModels(models: string[]): string[] {
+  const unique = Array.from(new Set(models.filter(Boolean)));
+  return unique.sort((a, b) => {
+    const idxA = PREFERRED_TEXT_ORDER.findIndex((p) => a === p || a.startsWith(p));
+    const idxB = PREFERRED_TEXT_ORDER.findIndex((p) => b === p || b.startsWith(p));
+    const rankA = idxA === -1 ? 999 : idxA;
+    const rankB = idxB === -1 ? 999 : idxB;
+    if (rankA !== rankB) return rankA - rankB;
+    return a.localeCompare(b);
+  });
+}
+
+function sortLiveModelsStandardFirst(models: string[]): string[] {
+  const unique = Array.from(new Set(models.filter(Boolean)));
+  return unique.sort((a, b) => {
+    const extA = a.includes('extended-thinking') ? 1 : 0;
+    const extB = b.includes('extended-thinking') ? 1 : 0;
+    if (extA !== extB) return extA - extB;
+    const idxA = PREFERRED_LIVE_ORDER.findIndex((p) => a === p || a.startsWith(p));
+    const idxB = PREFERRED_LIVE_ORDER.findIndex((p) => b === p || b.startsWith(p));
+    const rankA = idxA === -1 ? 999 : idxA;
+    const rankB = idxB === -1 ? 999 : idxB;
+    if (rankA !== rankB) return rankA - rankB;
+    return a.localeCompare(b);
+  });
+}
+
 function pickBestModel(available: string[], preferredOrder: string[], fallback: string): string {
+  const ordered = [
+    ...available.filter((m) => !m.includes('extended-thinking')),
+    ...available.filter((m) => m.includes('extended-thinking')),
+  ];
   for (const candidate of preferredOrder) {
-    const found = available.find((m) => m === candidate || m.startsWith(candidate));
-    if (found) return found;
+    const exact = ordered.find((m) => m === candidate);
+    if (exact) return exact;
+    const prefix = ordered.find((m) => m.startsWith(candidate));
+    if (prefix) return prefix;
   }
-  return available[0] || fallback;
+  return ordered[0] || fallback;
+}
+
+async function discoverTextModels(apiKey: string): Promise<string[]> {
+  const cached = discoveredTextModelsCache.get(apiKey);
+  if (cached) return cached;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+      { signal: controller.signal }
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      models?: Array<{
+        name: string;
+        supportedGenerationMethods?: string[];
+      }>;
+    };
+    const filtered = (data.models || [])
+      .filter(
+        (m) =>
+          m.supportedGenerationMethods?.includes('generateContent') &&
+          m.name.includes('gemini') &&
+          !/(embedding|tts|transcribe|translate|live|imagen|veo|banana|genie|cyber|aqa|robotics)/i.test(
+            m.name
+          )
+      )
+      .map((m) => m.name.replace(/^models\//, ''));
+    const ranked = rankTextModels(filtered);
+    if (ranked.length > 0) {
+      discoveredTextModelsCache.set(apiKey, ranked);
+    }
+    return ranked;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function buildActiveMistakesBlock(brain: BrainState): string {
@@ -367,6 +452,9 @@ function buildDemoPolish(category: PolishCategory, draft: string): PolishResult 
 }
 
 class GeminiTextServiceImpl implements IGeminiTextService {
+  private workingTtsModel: string | null = null;
+  private failedTtsModels = new Set<string>();
+
   isConfigured(): boolean {
     return Boolean(storageService.getConfig().geminiApiKey.trim());
   }
@@ -378,8 +466,8 @@ class GeminiTextServiceImpl implements IGeminiTextService {
         valid: false,
         textModels: [],
         liveModels: [],
-        recommendedTextModel: 'gemini-2.5-flash',
-        recommendedLiveModel: 'gemini-2.5-flash-native-audio-preview-12-2025',
+        recommendedTextModel: 'gemini-3.8-flash',
+        recommendedLiveModel: 'gemini-4-live',
         error: 'API Key cannot be empty.',
       };
     }
@@ -394,8 +482,8 @@ class GeminiTextServiceImpl implements IGeminiTextService {
           valid: false,
           textModels: [],
           liveModels: [],
-          recommendedTextModel: 'gemini-2.5-flash',
-          recommendedLiveModel: 'gemini-2.5-flash-native-audio-preview-12-2025',
+          recommendedTextModel: 'gemini-3.8-flash',
+          recommendedLiveModel: 'gemini-4-live',
           error: `Gemini API rejected key (${res.status}): ${errBody.slice(0, 140)}`,
         };
       }
@@ -408,28 +496,42 @@ class GeminiTextServiceImpl implements IGeminiTextService {
       };
 
       const rawModels = data.models || [];
-      const textModels = rawModels
-        .filter(
-          (m) =>
-            m.supportedGenerationMethods?.includes('generateContent') &&
-            m.name.includes('gemini') &&
-            !m.name.includes('embedding')
-        )
-        .map((m) => m.name.replace(/^models\//, ''));
+      const textModels = rankTextModels(
+        rawModels
+          .filter(
+            (m) =>
+              m.supportedGenerationMethods?.includes('generateContent') &&
+              m.name.includes('gemini') &&
+              !/(embedding|tts|transcribe|translate|live|imagen|veo|banana|genie|cyber|aqa|robotics)/i.test(
+                m.name
+              )
+          )
+          .map((m) => m.name.replace(/^models\//, ''))
+      );
 
-      const liveModels = rawModels
-        .filter((m) => m.supportedGenerationMethods?.includes('bidiGenerateContent'))
-        .map((m) => m.name.replace(/^models\//, ''));
+      const liveModels = sortLiveModelsStandardFirst(
+        rawModels
+          .filter(
+            (m) =>
+              m.supportedGenerationMethods?.includes('bidiGenerateContent') &&
+              !/(transcribe|translate)/i.test(m.name)
+          )
+          .map((m) => m.name.replace(/^models\//, ''))
+      );
+
+      if (textModels.length > 0) {
+        discoveredTextModelsCache.set(trimmedKey, textModels);
+      }
 
       const recommendedTextModel = pickBestModel(
         textModels,
         PREFERRED_TEXT_ORDER,
-        'gemini-2.5-flash'
+        'gemini-3.8-flash'
       );
       const recommendedLiveModel = pickBestModel(
         liveModels,
         PREFERRED_LIVE_ORDER,
-        'gemini-2.5-flash-native-audio-preview-12-2025'
+        'gemini-4-live'
       );
 
       storageService.saveConfig({
@@ -450,8 +552,8 @@ class GeminiTextServiceImpl implements IGeminiTextService {
         valid: false,
         textModels: [],
         liveModels: [],
-        recommendedTextModel: 'gemini-2.5-flash',
-        recommendedLiveModel: 'gemini-2.5-flash-native-audio-preview-12-2025',
+        recommendedTextModel: 'gemini-3.8-flash',
+        recommendedLiveModel: 'gemini-4-live',
         error: err instanceof Error ? err.message : 'Network error while verifying Gemini key.',
       };
     }
@@ -467,34 +569,83 @@ class GeminiTextServiceImpl implements IGeminiTextService {
     const ai = new GoogleGenAI({ apiKey });
 
     const candidates = Array.from(
-      new Set([modelName, 'gemini-2.5-flash', 'gemini-2.0-flash'].filter(Boolean))
+      new Set(
+        [modelName, ...PREFERRED_TEXT_ORDER].filter(
+          (m) => Boolean(m) && !/^gemini-(1\.|2\.0|2\.5)/i.test(m)
+        )
+      )
     );
 
+    const tried = new Set<string>();
     let lastError: unknown = null;
+    let sawNotFound = false;
+
+    const tryCandidate = async (candidate: string): Promise<T> => {
+      tried.add(candidate);
+      const needsThinkingLow =
+        candidate.startsWith('gemini-3.8') ||
+        candidate.startsWith('gemini-4') ||
+        candidate.startsWith('gemini-3.6');
+
+      const config: Record<string, unknown> = {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: responseSchema as never,
+      };
+      if (needsThinkingLow) {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      }
+
+      const response = await ai.models.generateContent({
+        model: candidate,
+        contents: contents as never,
+        config: config as never,
+      });
+      const text = response.text;
+      if (!text) throw new Error('Empty response from Gemini');
+      const parsed = JSON.parse(text) as T;
+      if (candidate !== storageService.getConfig().preferredTextModel) {
+        storageService.saveConfig({ preferredTextModel: candidate });
+      }
+      return parsed;
+    };
+
     for (const candidate of candidates) {
       try {
-        const response = await ai.models.generateContent({
-          model: candidate,
-          contents: contents as never,
-          config: {
-            systemInstruction,
-            responseMimeType: 'application/json',
-            responseSchema: responseSchema as never,
-            temperature: 0.7,
-          },
-        });
-        const text = response.text;
-        if (!text) throw new Error('Empty response from Gemini');
-        return JSON.parse(text) as T;
+        return await tryCandidate(candidate);
       } catch (err) {
         lastError = err;
         const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
         if (msg.includes('api key') || msg.includes('401') || msg.includes('403')) {
           throw err;
         }
-        // Otherwise try fallback candidate model
+        if (
+          msg.includes('404') ||
+          msg.includes('not_found') ||
+          msg.includes('not found') ||
+          msg.includes('no longer available')
+        ) {
+          sawNotFound = true;
+        }
       }
     }
+
+    if (sawNotFound) {
+      const discovered = await discoverTextModels(apiKey);
+      for (const candidate of discovered) {
+        if (tried.has(candidate)) continue;
+        try {
+          return await tryCandidate(candidate);
+        } catch (err) {
+          lastError = err;
+          const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+          if (msg.includes('api key') || msg.includes('401') || msg.includes('403')) {
+            throw err;
+          }
+        }
+      }
+    }
+
     throw lastError instanceof Error ? lastError : new Error('Gemini generation failed');
   }
 
@@ -904,50 +1055,73 @@ Rewrite the draft into crisp, natural, high-impact tech English. Provide:
 
     // Primary: Gemini Neural Audio TTS when API key is configured
     if (this.isConfigured()) {
-      try {
-        const config = storageService.getConfig();
-        const ai = new GoogleGenAI({ apiKey: config.geminiApiKey.trim() });
-        const response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash-preview-tts',
-          contents: [
-            {
-              role: 'user',
-              parts: [{ text: 'Read naturally in clear conversational English: ' + clean }],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: {
-                  voiceName: config.voiceName || 'Aoede',
-                },
-              },
-            },
-          },
-        });
+      const config = storageService.getConfig();
+      const ai = new GoogleGenAI({ apiKey: config.geminiApiKey.trim() });
+      const ttsCandidates = Array.from(
+        new Set(
+          [this.workingTtsModel, ...PREFERRED_TTS_ORDER]
+            .filter((m): m is string => Boolean(m))
+            .filter((m) => !this.failedTtsModels.has(m))
+        )
+      );
 
+      for (const ttsModel of ttsCandidates) {
         if (this.speakGeneration !== myGen) {
           return;
         }
+        try {
+          const response = await ai.models.generateContent({
+            model: ttsModel,
+            contents: [
+              {
+                role: 'user',
+                parts: [{ text: 'Read naturally in clear conversational English: ' + clean }],
+              },
+            ],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: {
+                    voiceName: config.voiceName || 'Aoede',
+                  },
+                },
+              },
+            },
+          });
 
-        const inlineData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-        if (inlineData?.data) {
-          let parsedRate = 24000;
-          if (inlineData.mimeType) {
-            const match = inlineData.mimeType.match(/rate=(\d+)/i);
-            if (match) {
-              const rate = Number.parseInt(match[1], 10);
-              if (Number.isFinite(rate) && rate >= 8000 && rate <= 96000) {
-                parsedRate = rate;
-              }
+          if (this.speakGeneration !== myGen) {
+            return;
+          }
+
+          const parts = response.candidates?.[0]?.content?.parts || [];
+          const audioPart = parts.find((p) => Boolean(p.inlineData?.data));
+          const inlineData = audioPart?.inlineData;
+          if (inlineData?.data) {
+            this.workingTtsModel = ttsModel;
+            await playAudioBase64(inlineData.data, inlineData.mimeType);
+            return;
+          }
+        } catch (err) {
+          if (this.speakGeneration !== myGen) {
+            return;
+          }
+          const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+          if (
+            msg.includes('404') ||
+            msg.includes('not_found') ||
+            msg.includes('not found') ||
+            msg.includes('no longer available')
+          ) {
+            this.failedTtsModels.add(ttsModel);
+            if (this.workingTtsModel === ttsModel) {
+              this.workingTtsModel = null;
             }
           }
-          await playPcm24kBase64(inlineData.data, parsedRate);
-          return;
+          if (msg.includes('api key') || msg.includes('401') || msg.includes('403')) {
+            break;
+          }
         }
-      } catch {
-        // Fall through to window.speechSynthesis if TTS API fails
       }
     }
 

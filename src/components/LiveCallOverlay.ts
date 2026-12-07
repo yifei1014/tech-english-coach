@@ -227,7 +227,6 @@ export class LiveCallOverlay {
       const text = inlineInput.value.trim();
       if (!text) return;
       geminiLiveService.sendTextInCall(text);
-      this.handleTranscript('user', text, true);
       inlineInput.value = '';
     });
   }
@@ -237,8 +236,8 @@ export class LiveCallOverlay {
     const labels: Record<LiveConnectionState, string> = {
       idle: '准备就绪',
       connecting: '连接中...',
-      connected: '已连接 · 聆听中...',
-      listening: '聆听中...',
+      connected: this.stateDetail ? `${this.stateDetail} · 聆听中...` : '已连接 · 聆听中...',
+      listening: this.stateDetail ? `${this.stateDetail} · 聆听中...` : '聆听中...',
       speaking: '教练回应中（随时开口可打断）',
       reconnecting: '网络波动，重连中...',
       error: this.stateDetail || '连接异常',
