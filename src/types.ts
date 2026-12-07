@@ -122,6 +122,7 @@ export interface AppConfig {
   preferredLiveModel: string;
   voiceName: VoiceName;
   githubToken: string;
+  githubRepo?: string;
   gistId: string;
   showLiveSubtitles: boolean;
 }

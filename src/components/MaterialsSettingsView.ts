@@ -186,14 +186,26 @@ export class MaterialsSettingsView {
             </div>
 
             <div class="field-group">
-              <label class="field-label" for="input-github-token">GitHub Personal Access Token（仅需 gist 权限）</label>
+              <label class="field-label" for="input-github-repo">私有云同步仓库 (owner/repo)</label>
+              <input
+                id="input-github-repo"
+                class="field-input"
+                type="text"
+                value="${escapeHtml(config.githubRepo || 'yifei1014/tech-english-coach-brain')}"
+                placeholder="yifei1014/tech-english-coach-brain"
+                autocomplete="off"
+              />
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="input-github-token">GitHub Fine-Grained Token (仅需该私有库的 Contents 读写权限)</label>
               <div class="input-with-action">
                 <input
                   id="input-github-token"
                   class="field-input"
                   type="${this.showGithubToken ? 'text' : 'password'}"
                   value="${escapeHtml(config.githubToken)}"
-                  placeholder="ghp_... 或 github_pat_..."
+                  placeholder="github_pat_... 或 ghp_..."
                   autocomplete="off"
                 />
                 <button id="btn-toggle-github-token" class="btn btn--ghost btn--compact" type="button" style="min-height: 40px;">
@@ -202,32 +214,43 @@ export class MaterialsSettingsView {
               </div>
             </div>
 
-            <div class="field-group">
-              <label class="field-label" for="input-gist-id">私有 Gist ID（留空则自动新建）</label>
-              <input
-                id="input-gist-id"
-                class="field-input"
-                type="text"
-                value="${escapeHtml(config.gistId)}"
-                placeholder="例如：a1b2c3d4e5f6..."
-                autocomplete="off"
-              />
-            </div>
+            <button
+              id="btn-sync-repo"
+              class="btn btn--primary btn--full"
+              type="button"
+              ${this.isSyncing ? 'disabled' : ''}
+            >${this.isSyncing ? '正在连接并同步...' : '连接并立即同步到私有库'}</button>
 
-            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
-              <button
-                id="btn-bind-gist"
-                class="btn btn--secondary"
-                type="button"
-                ${this.isBindingGist ? 'disabled' : ''}
-              >${this.isBindingGist ? '绑定中...' : '一键创建/绑定私有云档案'}</button>
-              <button
-                id="btn-sync-now"
-                class="btn btn--primary"
-                type="button"
-                ${this.isSyncing ? 'disabled' : ''}
-              >${this.isSyncing ? '同步中...' : '立即同步'}</button>
-            </div>
+            <details style="font-size: 0.75rem; color: var(--ink-secondary);">
+              <summary style="cursor: pointer; font-weight: 600; padding: 4px 0;">备选：使用私有 Gist ID 同步</summary>
+              <div style="display: flex; flex-direction: column; gap: 8px; padding-top: 8px;">
+                <div class="field-group">
+                  <label class="field-label" for="input-gist-id">私有 Gist ID（无 <code>/</code> 时启用 Gist 回退）</label>
+                  <input
+                    id="input-gist-id"
+                    class="field-input"
+                    type="text"
+                    value="${escapeHtml(config.gistId)}"
+                    placeholder="例如：a1b2c3d4e5f6..."
+                    autocomplete="off"
+                  />
+                </div>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+                  <button
+                    id="btn-bind-gist"
+                    class="btn btn--secondary"
+                    type="button"
+                    ${this.isBindingGist ? 'disabled' : ''}
+                  >${this.isBindingGist ? '绑定中...' : '创建/绑定 Gist'}</button>
+                  <button
+                    id="btn-sync-now"
+                    class="btn btn--secondary"
+                    type="button"
+                    ${this.isSyncing ? 'disabled' : ''}
+                  >${this.isSyncing ? '同步中...' : '立即同步'}</button>
+                </div>
+              </div>
+            </details>
 
             <hr style="border: none; border-top: 1px solid var(--border-hairline); margin: 4px 0;" />
 
@@ -280,10 +303,17 @@ export class MaterialsSettingsView {
   }
 
   private renderSyncRows(syncStatus: SyncStatus): string {
+    const config = storageService.getConfig();
     const hasLocalBridge =
       syncStatus.channel === 'local_bridge' || syncStatus.channel === 'local_bridge_and_gist';
-    const hasGist =
+    const hasCloud =
       syncStatus.channel === 'github_gist' || syncStatus.channel === 'local_bridge_and_gist';
+    const cloudLabel =
+      config.githubToken.trim() && (config.githubRepo || '').includes('/')
+        ? `GitHub 私有库 (${config.githubRepo})`
+        : config.gistId.trim()
+          ? 'GitHub Private Gist 云同步'
+          : 'GitHub 私有库云同步';
     const lastTime = syncStatus.lastSyncedAt
       ? new Date(syncStatus.lastSyncedAt).toLocaleTimeString('zh-CN', { hour12: false })
       : '尚未同步';
@@ -296,15 +326,15 @@ export class MaterialsSettingsView {
         </span>
       </div>
       <div class="status-row">
-        <span>GitHub Private Gist 云同步</span>
+        <span>${escapeHtml(cloudLabel)}</span>
         <span class="badge ${
           syncStatus.state === 'error'
             ? 'badge--sync-error'
-            : hasGist && syncStatus.state === 'synced'
+            : hasCloud && syncStatus.state === 'synced'
               ? 'badge--sync-ok'
               : 'badge--sync-local'
         }">
-          ${hasGist ? (syncStatus.state === 'synced' ? '已同步' : syncStatus.state) : '未绑定'} · ${escapeHtml(lastTime)}
+          ${hasCloud ? (syncStatus.state === 'synced' ? '已同步' : syncStatus.state) : '未连接'} · ${escapeHtml(lastTime)}
         </span>
       </div>
     `;
@@ -374,10 +404,23 @@ export class MaterialsSettingsView {
       this.onToast(`已切换实时语音音色：${voiceSelect.value}`);
     });
 
-    // GitHub Gist Sync
+    // GitHub Private Repo & Fallback Gist Sync
+    const ghRepoInput = this.container.querySelector<HTMLInputElement>('#input-github-repo');
     const ghTokenInput = this.container.querySelector<HTMLInputElement>('#input-github-token');
     const gistIdInput = this.container.querySelector<HTMLInputElement>('#input-gist-id');
 
+    const saveCloudInputs = () => {
+      storageService.saveConfig({
+        ...(geminiInput ? { geminiApiKey: geminiInput.value.trim() } : {}),
+        ...(ghRepoInput ? { githubRepo: ghRepoInput.value.trim() } : {}),
+        ...(ghTokenInput ? { githubToken: ghTokenInput.value.trim() } : {}),
+        ...(gistIdInput ? { gistId: gistIdInput.value.trim() } : {}),
+      });
+    };
+
+    ghRepoInput?.addEventListener('change', () => {
+      storageService.saveConfig({ githubRepo: ghRepoInput.value.trim() });
+    });
     ghTokenInput?.addEventListener('change', () => {
       storageService.saveConfig({ githubToken: ghTokenInput.value.trim() });
     });
@@ -386,17 +429,23 @@ export class MaterialsSettingsView {
     });
 
     this.container.querySelector('#btn-toggle-github-token')?.addEventListener('click', () => {
-      if (ghTokenInput) {
-        storageService.saveConfig({ githubToken: ghTokenInput.value.trim() });
-      }
-      if (gistIdInput) {
-        storageService.saveConfig({ gistId: gistIdInput.value.trim() });
-      }
+      saveCloudInputs();
       this.showGithubToken = !this.showGithubToken;
       this.render(storageService.getBrain());
     });
 
+    this.container.querySelector('#btn-sync-repo')?.addEventListener('click', () => {
+      saveCloudInputs();
+      const cfg = storageService.getConfig();
+      if (!cfg.githubToken.trim() || !(cfg.githubRepo || '').includes('/')) {
+        this.onToast('请填写私有仓库 (owner/repo) 和 GitHub Fine-Grained Token');
+        return;
+      }
+      void this.handleSyncNow(true);
+    });
+
     this.container.querySelector('#btn-bind-gist')?.addEventListener('click', () => {
+      saveCloudInputs();
       const token = ghTokenInput?.value.trim() || storageService.getConfig().githubToken;
       const existingGistId = gistIdInput?.value.trim() || storageService.getConfig().gistId;
       if (!token && !existingGistId) {
@@ -407,38 +456,14 @@ export class MaterialsSettingsView {
     });
 
     this.container.querySelector('#btn-sync-now')?.addEventListener('click', () => {
-      if (ghTokenInput) {
-        storageService.saveConfig({ githubToken: ghTokenInput.value.trim() });
-      }
-      if (gistIdInput) {
-        storageService.saveConfig({ gistId: gistIdInput.value.trim() });
-      }
-      void this.handleSyncNow();
+      saveCloudInputs();
+      void this.handleSyncNow(false);
     });
 
     // Pairing URL + QR Code
     this.container.querySelector('#btn-generate-pairing')?.addEventListener('click', () => {
-      if (geminiInput) {
-        storageService.saveConfig({ geminiApiKey: geminiInput.value.trim() });
-      }
-      if (ghTokenInput) {
-        storageService.saveConfig({ githubToken: ghTokenInput.value.trim() });
-      }
-      if (gistIdInput) {
-        storageService.saveConfig({ gistId: gistIdInput.value.trim() });
-      }
-      this.pairingUrl = storageService.generatePairingUrl();
-      void QRCode.toString(this.pairingUrl, { type: 'svg', margin: 1, width: 180 })
-        .then((svg) => {
-          this.pairingQrSvg = svg;
-          this.render(storageService.getBrain());
-          this.onToast('已生成手机一键配对二维码与链接');
-        })
-        .catch(() => {
-          this.pairingQrSvg = '';
-          this.render(storageService.getBrain());
-          this.onToast('已生成手机一键配对链接');
-        });
+      saveCloudInputs();
+      void this.refreshPairingQr(true);
     });
 
     this.container.querySelector('#btn-copy-pairing')?.addEventListener('click', () => {
@@ -448,6 +473,26 @@ export class MaterialsSettingsView {
         .then(() => this.onToast('配对链接已复制到剪贴板'))
         .catch(() => this.onToast('复制失败，请长按链接手动复制'));
     });
+  }
+
+  private async refreshPairingQr(showToast: boolean): Promise<void> {
+    this.pairingUrl = storageService.generatePairingUrl();
+    try {
+      this.pairingQrSvg = await QRCode.toString(this.pairingUrl, {
+        type: 'svg',
+        margin: 1,
+        width: 180,
+      });
+      if (showToast) {
+        this.onToast('已生成手机一键配对二维码与链接');
+      }
+    } catch {
+      this.pairingQrSvg = '';
+      if (showToast) {
+        this.onToast('已生成手机一键配对链接');
+      }
+    }
+    this.render(storageService.getBrain());
   }
 
   private async handleProbeModels(key: string): Promise<void> {
@@ -497,15 +542,29 @@ export class MaterialsSettingsView {
     }
   }
 
-  private async handleSyncNow(): Promise<void> {
+  private async handleSyncNow(generateQrAfter = false): Promise<void> {
     this.isSyncing = true;
     this.render(storageService.getBrain());
 
     try {
       const status = await storageService.syncNow();
+      if (generateQrAfter) {
+        this.pairingUrl = storageService.generatePairingUrl();
+        try {
+          this.pairingQrSvg = await QRCode.toString(this.pairingUrl, {
+            type: 'svg',
+            margin: 1,
+            width: 180,
+          });
+        } catch {
+          this.pairingQrSvg = '';
+        }
+      }
       this.onToast(
         status.state === 'synced'
-          ? '已与共享大脑完成双向同步'
+          ? generateQrAfter
+            ? '私有库同步成功，已更新手机配对二维码'
+            : '已与共享大脑完成双向同步'
           : status.message || '同步完成'
       );
       this.onConfigUpdated();

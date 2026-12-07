@@ -12,6 +12,8 @@ import type {
 const BRAIN_STORAGE_KEY = 'tec_brain_v1';
 const CONFIG_STORAGE_KEY = 'tec_config_v1';
 const GIST_FILENAME = 'tech-english-coach-brain.json';
+const REPO_BRAIN_PATH = 'brain_state.json';
+const DEFAULT_GITHUB_REPO = 'yifei1014/tech-english-coach-brain';
 
 const DEFAULT_CONFIG: AppConfig = {
   geminiApiKey: '',
@@ -19,6 +21,7 @@ const DEFAULT_CONFIG: AppConfig = {
   preferredLiveModel: 'gemini-2.5-flash-native-audio-preview-12-2025',
   voiceName: 'Aoede',
   githubToken: '',
+  githubRepo: DEFAULT_GITHUB_REPO,
   gistId: '',
   showLiveSubtitles: true,
 };
@@ -132,6 +135,22 @@ function decodeBase64Url(encoded: string): string {
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
+  return new TextDecoder().decode(bytes);
+}
+
+function encodeBase64Utf8(str: string): string {
+  const bytes = new TextEncoder().encode(str);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function decodeBase64Utf8(b64: string): string {
+  const cleaned = b64.replace(/\s/g, '');
+  const binary = atob(cleaned);
+  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
   return new TextDecoder().decode(bytes);
 }
 
@@ -263,6 +282,7 @@ class StorageServiceImpl implements IStorageService {
   private localBridgeAvailable = false;
   private initialized = false;
   private visibilityBound = false;
+  private repoFileSha: string | null = null;
 
   constructor() {
     this.config = this.loadConfigFromStorage();
@@ -278,7 +298,14 @@ class StorageServiceImpl implements IStorageService {
       const raw = localStorage.getItem(CONFIG_STORAGE_KEY);
       if (!raw) return { ...DEFAULT_CONFIG };
       const parsed = JSON.parse(raw) as Partial<AppConfig>;
-      return { ...DEFAULT_CONFIG, ...parsed };
+      return {
+        ...DEFAULT_CONFIG,
+        ...parsed,
+        githubRepo:
+          typeof parsed.githubRepo === 'string' && parsed.githubRepo.trim()
+            ? parsed.githubRepo.trim()
+            : DEFAULT_GITHUB_REPO,
+      };
     } catch {
       return { ...DEFAULT_CONFIG };
     }
@@ -466,6 +493,121 @@ class StorageServiceImpl implements IStorageService {
     }
   }
 
+  private getRepoParts(): { owner: string; repo: string; fullName: string } | null {
+    const raw = (this.config.githubRepo || '').trim();
+    if (!raw.includes('/')) return null;
+    const parts = raw.split('/').map((s) => s.trim()).filter(Boolean);
+    if (parts.length !== 2) return null;
+    return { owner: parts[0], repo: parts[1], fullName: `${parts[0]}/${parts[1]}` };
+  }
+
+  private hasRepoSyncConfigured(): boolean {
+    return Boolean(this.config.githubToken.trim() && this.getRepoParts());
+  }
+
+  private async fetchGithubRepoBrain(): Promise<BrainState | null> {
+    const token = this.config.githubToken.trim();
+    const repo = this.getRepoParts();
+    if (!token || !repo) return null;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const url = `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/contents/${REPO_BRAIN_PATH}`;
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+        },
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (res.status === 404) {
+        this.repoFileSha = null;
+        return null;
+      }
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        sha?: string;
+        content?: string;
+      };
+      if (data.sha) {
+        this.repoFileSha = data.sha;
+      }
+      if (!data.content) return null;
+      const decoded = decodeBase64Utf8(data.content);
+      const parsed = JSON.parse(decoded) as BrainState;
+      return parsed && parsed.profile ? parsed : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async pushGithubRepoBrain(brain: BrainState, isRetry = false): Promise<boolean> {
+    const token = this.config.githubToken.trim();
+    const repo = this.getRepoParts();
+    if (!token || !repo) return false;
+
+    const url = `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/contents/${REPO_BRAIN_PATH}`;
+
+    // Fetch current SHA first if unknown so updates to existing files succeed cleanly
+    if (this.repoFileSha === null) {
+      const remote = await this.fetchGithubRepoBrain();
+      if (remote && !isRetry) {
+        brain = mergeBrains(brain, remote);
+        this.brain = brain;
+        this.saveBrainToStorage(this.brain);
+        this.notifyBrainListeners();
+      }
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    try {
+      const payload: {
+        message: string;
+        content: string;
+        sha?: string;
+      } = {
+        message: 'Auto-sync coach memory',
+        content: encodeBase64Utf8(JSON.stringify(brain, null, 2) + '\n'),
+      };
+      if (this.repoFileSha) {
+        payload.sha = this.repoFileSha;
+      }
+
+      const res = await fetch(url, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+
+      if ((res.status === 409 || res.status === 422) && !isRetry) {
+        this.repoFileSha = null;
+        return this.pushGithubRepoBrain(brain, true);
+      }
+      if (!res.ok) return false;
+
+      const result = (await res.json()) as { content?: { sha?: string } };
+      if (result.content?.sha) {
+        this.repoFileSha = result.content.sha;
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private bindVisibilityFlush(): void {
     if (this.visibilityBound || typeof document === 'undefined') return;
     this.visibilityBound = true;
@@ -496,41 +638,53 @@ class StorageServiceImpl implements IStorageService {
     const localStored = this.loadBrainFromStorage();
     let merged = localStored ? localStored : createInitialBrainState();
 
-    const [bridgeBrain, gistBrain] = await Promise.all([
+    const hasRepoSync = this.hasRepoSyncConfigured();
+    const hasGistRead = !hasRepoSync && Boolean(this.config.gistId.trim() && !this.config.gistId.includes('/'));
+    const hasGistWrite = hasGistRead && Boolean(this.config.githubToken.trim());
+
+    const [bridgeBrain, cloudBrain] = await Promise.all([
       this.fetchLocalBridge(),
-      this.fetchGithubGist(),
+      hasRepoSync
+        ? this.fetchGithubRepoBrain()
+        : hasGistRead
+          ? this.fetchGithubGist()
+          : Promise.resolve(null),
     ]);
 
     if (bridgeBrain) {
       merged = mergeBrains(merged, bridgeBrain);
     }
-    if (gistBrain) {
-      merged = mergeBrains(merged, gistBrain);
+    if (cloudBrain) {
+      merged = mergeBrains(merged, cloudBrain);
     }
 
     this.brain = merged;
     this.saveBrainToStorage(this.brain);
 
-    const hasGistRead = Boolean(this.config.gistId.trim());
-    const hasGistWrite = Boolean(this.config.githubToken.trim() && this.config.gistId.trim());
-    const gistPullOk = Boolean(gistBrain);
+    const gistPullOk = hasGistRead && Boolean(cloudBrain);
 
-    if (this.localBridgeAvailable || hasGistWrite || gistPullOk) {
+    if (this.localBridgeAvailable || hasRepoSync || hasGistWrite || gistPullOk) {
       // Push back merged state if writable remote exists
-      const [localPushOk, gistPushOk] = await Promise.all([
+      const [localPushOk, cloudPushOk] = await Promise.all([
         this.localBridgeAvailable ? this.pushLocalBridge(this.brain) : Promise.resolve(false),
-        hasGistWrite ? this.pushGithubGist(this.brain) : Promise.resolve(false),
+        hasRepoSync
+          ? this.pushGithubRepoBrain(this.brain)
+          : hasGistWrite
+            ? this.pushGithubGist(this.brain)
+            : Promise.resolve(false),
       ]);
-      const finalChannel = this.resolveChannel(localPushOk, gistPushOk || gistPullOk);
+      const finalChannel = this.resolveChannel(localPushOk, cloudPushOk || gistPullOk);
       this.setSyncStatus({
-        state: finalChannel === 'browser_storage' ? 'local_only' : 'synced',
+        state: finalChannel === 'browser_storage' ? 'error' : 'synced',
         channel: finalChannel,
         lastSyncedAt:
           finalChannel === 'browser_storage' ? null : new Date().toISOString(),
         message:
-          !hasGistWrite && gistPullOk
-            ? '已拉取云端档案（只读模式，填入 GitHub Token 可写回）'
-            : undefined,
+          finalChannel === 'browser_storage'
+            ? '云端仓库连接失败，请检查仓库名与 Token 权限'
+            : !hasRepoSync && !hasGistWrite && gistPullOk
+              ? '已拉取云端档案（只读模式，填入 GitHub Token 可写回）'
+              : undefined,
       });
     } else if (hasGistRead) {
       this.setSyncStatus({
@@ -716,6 +870,12 @@ class StorageServiceImpl implements IStorageService {
   }
 
   saveConfig(partial: Partial<AppConfig>): AppConfig {
+    if (
+      partial.githubRepo !== undefined &&
+      partial.githubRepo.trim() !== (this.config.githubRepo || '').trim()
+    ) {
+      this.repoFileSha = null;
+    }
     this.config = { ...this.config, ...partial };
     this.saveConfigToStorage(this.config);
     return this.getConfig();
@@ -749,10 +909,11 @@ class StorageServiceImpl implements IStorageService {
       this.debounceTimer = null;
     }
 
-    const hasGistRead = Boolean(this.config.gistId.trim());
-    const hasGistWrite = Boolean(this.config.githubToken.trim() && this.config.gistId.trim());
+    const hasRepoSync = this.hasRepoSyncConfigured();
+    const hasGistRead = !hasRepoSync && Boolean(this.config.gistId.trim() && !this.config.gistId.includes('/'));
+    const hasGistWrite = hasGistRead && Boolean(this.config.githubToken.trim());
 
-    if (!this.localBridgeAvailable && !hasGistRead) {
+    if (!this.localBridgeAvailable && !hasRepoSync && !hasGistRead) {
       // Re-probe local bridge once in case server restarted
       const probed = await this.fetchLocalBridge();
       if (probed) {
@@ -762,12 +923,12 @@ class StorageServiceImpl implements IStorageService {
       }
     }
 
-    if (!this.localBridgeAvailable && !hasGistRead) {
+    if (!this.localBridgeAvailable && !hasRepoSync && !hasGistRead) {
       this.setSyncStatus({
         state: 'local_only',
         channel: 'browser_storage',
         lastSyncedAt: this.syncStatus.lastSyncedAt,
-        message: 'Saved in browser storage (no cloud Gist configured)',
+        message: 'Saved in browser storage (no cloud repo or Gist configured)',
       });
       return this.getSyncStatus();
     }
@@ -778,9 +939,13 @@ class StorageServiceImpl implements IStorageService {
       message: 'Syncing shared brain...',
     });
 
-    const [probedBridge, gistBrain] = await Promise.all([
+    const [probedBridge, cloudBrain] = await Promise.all([
       !this.localBridgeAvailable ? this.fetchLocalBridge() : Promise.resolve(null),
-      hasGistRead ? this.fetchGithubGist() : Promise.resolve(null),
+      hasRepoSync
+        ? this.fetchGithubRepoBrain()
+        : hasGistRead
+          ? this.fetchGithubGist()
+          : Promise.resolve(null),
     ]);
 
     let mergedChanged = false;
@@ -788,8 +953,8 @@ class StorageServiceImpl implements IStorageService {
       this.brain = mergeBrains(this.brain, probedBridge);
       mergedChanged = true;
     }
-    if (gistBrain) {
-      this.brain = mergeBrains(this.brain, gistBrain);
+    if (cloudBrain) {
+      this.brain = mergeBrains(this.brain, cloudBrain);
       mergedChanged = true;
     }
     if (mergedChanged) {
@@ -797,21 +962,25 @@ class StorageServiceImpl implements IStorageService {
       this.notifyBrainListeners();
     }
 
-    const [localOk, gistPushOk] = await Promise.all([
+    const [localOk, cloudPushOk] = await Promise.all([
       this.localBridgeAvailable ? this.pushLocalBridge(this.brain) : Promise.resolve(false),
-      hasGistWrite ? this.pushGithubGist(this.brain) : Promise.resolve(false),
+      hasRepoSync
+        ? this.pushGithubRepoBrain(this.brain)
+        : hasGistWrite
+          ? this.pushGithubGist(this.brain)
+          : Promise.resolve(false),
     ]);
 
-    const gistPullOk = Boolean(gistBrain);
-    const channel = this.resolveChannel(localOk, gistPushOk || gistPullOk);
+    const gistPullOk = hasGistRead && Boolean(cloudBrain);
+    const channel = this.resolveChannel(localOk, cloudPushOk || gistPullOk);
 
-    if (localOk || gistPushOk || gistPullOk) {
+    if (localOk || cloudPushOk || gistPullOk) {
       this.setSyncStatus({
         state: 'synced',
         channel,
         lastSyncedAt: new Date().toISOString(),
         message:
-          !hasGistWrite && gistPullOk
+          !hasRepoSync && !hasGistWrite && gistPullOk
             ? '已拉取云端档案（只读模式，填入 GitHub Token 可写回）'
             : undefined,
       });
@@ -820,7 +989,9 @@ class StorageServiceImpl implements IStorageService {
         state: 'error',
         channel: 'browser_storage',
         lastSyncedAt: this.syncStatus.lastSyncedAt,
-        message: 'Sync failed — changes remain safely stored locally',
+        message: hasRepoSync
+          ? '私有仓库同步失败 — 请确认仓库已创建且 Token 具有 Contents 读写权限'
+          : 'Sync failed — changes remain safely stored locally',
       });
     }
 
@@ -906,13 +1077,16 @@ class StorageServiceImpl implements IStorageService {
 
   generatePairingUrl(): string {
     const payload: Partial<
-      Pick<AppConfig, 'geminiApiKey' | 'githubToken' | 'gistId' | 'voiceName'>
+      Pick<AppConfig, 'geminiApiKey' | 'githubToken' | 'githubRepo' | 'gistId' | 'voiceName'>
     > = {};
     if (this.config.geminiApiKey.trim()) {
       payload.geminiApiKey = this.config.geminiApiKey.trim();
     }
     if (this.config.githubToken.trim()) {
       payload.githubToken = this.config.githubToken.trim();
+    }
+    if ((this.config.githubRepo || '').trim()) {
+      payload.githubRepo = (this.config.githubRepo || '').trim();
     }
     if (this.config.gistId.trim()) {
       payload.gistId = this.config.gistId.trim();
@@ -936,7 +1110,7 @@ class StorageServiceImpl implements IStorageService {
     try {
       const jsonStr = decodeBase64Url(match[1]);
       const payload = JSON.parse(jsonStr) as Partial<
-        Pick<AppConfig, 'geminiApiKey' | 'githubToken' | 'gistId' | 'voiceName'>
+        Pick<AppConfig, 'geminiApiKey' | 'githubToken' | 'githubRepo' | 'gistId' | 'voiceName'>
       >;
       const updates: Partial<AppConfig> = {};
       if (typeof payload.geminiApiKey === 'string' && payload.geminiApiKey.trim()) {
@@ -944,6 +1118,9 @@ class StorageServiceImpl implements IStorageService {
       }
       if (typeof payload.githubToken === 'string' && payload.githubToken.trim()) {
         updates.githubToken = payload.githubToken.trim();
+      }
+      if (typeof payload.githubRepo === 'string' && payload.githubRepo.trim()) {
+        updates.githubRepo = payload.githubRepo.trim();
       }
       if (typeof payload.gistId === 'string' && payload.gistId.trim()) {
         updates.gistId = payload.gistId.trim();
