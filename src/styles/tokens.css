@@ -1,0 +1,82 @@
+:root {
+  /* Surfaces — Tactile Editorial Mobile Studio */
+  --bg-canvas: hsl(40, 25%, 97.5%);
+  --bg-outer: hsl(38, 18%, 92.5%);
+  --bg-surface: hsl(0, 0%, 100%);
+  --bg-subtle: hsl(40, 20%, 94.5%);
+  --bg-muted: hsl(38, 15%, 90.5%);
+
+  /* Borders */
+  --border-hairline: hsl(35, 15%, 88%);
+  --border-strong: hsl(35, 14%, 78%);
+
+  /* Typography Ink */
+  --ink-primary: hsl(215, 28%, 13%);
+  --ink-secondary: hsl(215, 16%, 35%);
+  --ink-muted: hsl(215, 12%, 52%);
+  --ink-inverse: hsl(40, 25%, 98%);
+
+  /* Primary Accent — Deep Forest-Teal / Emerald */
+  --accent-primary: hsl(164, 68%, 28%);
+  --accent-primary-hover: hsl(164, 70%, 22%);
+  --accent-primary-soft: hsl(164, 42%, 94%);
+  --accent-primary-border: hsl(164, 34%, 80%);
+
+  /* Secondary Accent — Warm Terracotta / Amber */
+  --accent-amber: hsl(28, 84%, 48%);
+  --accent-amber-soft: hsl(32, 85%, 95%);
+  --accent-amber-border: hsl(30, 58%, 82%);
+
+  /* Mastery & Semantic States */
+  --status-red: hsl(6, 72%, 48%);
+  --status-red-soft: hsl(6, 76%, 96%);
+  --status-red-border: hsl(6, 56%, 85%);
+
+  --status-yellow: hsl(36, 86%, 42%);
+  --status-yellow-soft: hsl(38, 82%, 94%);
+  --status-yellow-border: hsl(38, 60%, 80%);
+
+  --status-green: hsl(162, 66%, 30%);
+  --status-green-soft: hsl(162, 46%, 94%);
+  --status-green-border: hsl(162, 36%, 80%);
+
+  /* Live Acoustic Studio Surface (Deep Obsidian — Zero Purple/Violet) */
+  --studio-bg: hsl(200, 22%, 9%);
+  --studio-surface: hsl(200, 18%, 14%);
+  --studio-surface-hover: hsl(200, 18%, 18%);
+  --studio-border: hsl(200, 14%, 22%);
+  --studio-ink: hsl(40, 25%, 95%);
+  --studio-muted: hsl(200, 12%, 62%);
+  --studio-emerald: hsl(162, 62%, 44%);
+  --studio-crimson: hsl(4, 72%, 52%);
+  --studio-crimson-hover: hsl(4, 74%, 45%);
+
+  /* Typography Families */
+  --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Type Scale */
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.9375rem;
+  --text-md: 1.0625rem;
+  --text-lg: 1.25rem;
+  --text-xl: 1.5rem;
+
+  /* Radii */
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 18px;
+  --radius-pill: 9999px;
+
+  /* Subtle Tactile Shadows */
+  --shadow-xs: 0 1px 2px rgba(20, 28, 36, 0.04);
+  --shadow-sm: 0 2px 8px rgba(20, 28, 36, 0.05);
+  --shadow-frame: 0 18px 50px rgba(20, 28, 36, 0.12);
+
+  /* Ergonomics & Safe Areas */
+  --tap-min: 44px;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+}

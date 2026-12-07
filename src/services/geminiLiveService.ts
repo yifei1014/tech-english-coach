@@ -1,0 +1,956 @@
+import {
+  GoogleGenAI,
+  Modality,
+  Type,
+  type FunctionDeclaration,
+  type LiveServerMessage,
+  type Session,
+} from '@google/genai';
+import type {
+  BrainState,
+  IGeminiLiveService,
+  LiveCallEvents,
+  PracticeScenario,
+} from '../types';
+import { geminiTextService } from './geminiTextService';
+import { storageService } from './storageService';
+
+const LIVE_FALLBACK_MODELS = [
+  'gemini-3.8-live',
+  'gemini-3.1-flash-live-preview',
+  'gemini-2.5-flash-native-audio-preview-12-2025',
+  'gemini-2.0-flash-live-001',
+];
+
+function buildLiveSystemInstruction(scenario: PracticeScenario, brain: BrainState): string {
+  const activeMistakes = brain.mistakes
+    .filter((m) => m.status === 'red' || m.status === 'yellow')
+    .slice(0, 5)
+    .map((m) => `- "${m.original}" -> "${m.upgrade}" (${m.pattern})`)
+    .join('\n');
+
+  const materialsParts: string[] = [];
+  if (brain.materials.targetRoles.trim()) {
+    materialsParts.push(`Target Roles: ${brain.materials.targetRoles.trim().slice(0, 500)}`);
+  }
+  if (brain.materials.resumeHighlights.trim()) {
+    materialsParts.push(`Resume: ${brain.materials.resumeHighlights.trim().slice(0, 500)}`);
+  }
+  if (brain.materials.starStories.trim()) {
+    materialsParts.push(`STAR Stories: ${brain.materials.starStories.trim().slice(0, 500)}`);
+  }
+
+  const scenarioFocus: Record<PracticeScenario, string> = {
+    smart:
+      'Smart Coach mode: blend a quick recall of their active mistakes with a realistic tech workplace or interview question.',
+    interview:
+      'Tech Interview mode: roleplay a friendly yet sharp Hiring Manager / Staff Engineer asking one question or follow-up at a time.',
+    daily:
+      'Daily Stand-up & Tech Sync mode: roleplay a peer engineer or tech lead discussing blockers, PRs, and alignment.',
+    drill:
+      '3-Minute Micro-Drill mode: prompt the learner with fast real-world tech situations requiring 1–2 crisp sentences.',
+    polish:
+      'Conversational coaching on phrasing and tone.',
+  };
+
+  return `You are a warm, sharp, Silicon Valley Tech English Voice Coach having a real-time voice call with a Tech / Engineering / Data professional.
+
+LEARNER STAGE: Stage ${brain.profile.currentStage} (1=De-Chinglish & fluency, 2=STAR & structured updates, 3=Senior trade-offs & ownership, 4=Executive pushback & alignment).
+SCENARIO: ${scenarioFocus[scenario] || scenarioFocus.smart}
+
+ACTIVE MISTAKES TO WATCH FOR:
+${activeMistakes || 'None recorded yet.'}
+
+LEARNER MATERIALS:
+${materialsParts.join('\n') || 'None uploaded yet.'}
+
+VOICE CALL RULES:
+1. Keep every spoken turn concise (2–3 natural spoken sentences max) so the call feels fast, interactive, and conversational.
+2. Speak in authentic Silicon Valley tech register (e.g., unblock, align on, trade-off, ownership, ramp up, bottleneck, push back).
+3. Whenever the learner uses Chinglish or stiff phrasing, gently model 1 crisp upgrade aloud AND silently call the "record_mistake" tool in the background.
+4. Whenever you introduce or the learner nails a high-value tech phrase, silently call the "save_phrase" tool.
+5. Start immediately with a warm 2-sentence greeting and ONE clear opening prompt for the "${scenario}" scenario.`;
+}
+
+const LIVE_TOOLS: Array<{ functionDeclarations: FunctionDeclaration[] }> = [
+  {
+    functionDeclarations: [
+      {
+        name: 'record_mistake',
+        description:
+          'Silently record a Chinglish or non-idiomatic tech phrase the learner said and its Silicon Valley upgrade.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            pattern: {
+              type: Type.STRING,
+              description: 'Short category tag, e.g. "Meeting Verb" or "STAR Ownership".',
+            },
+            original: {
+              type: Type.STRING,
+              description: 'What the learner actually said.',
+            },
+            upgrade: {
+              type: Type.STRING,
+              description: 'The crisp, idiomatic tech English upgrade.',
+            },
+            explanation: {
+              type: Type.STRING,
+              description: 'Brief explanation in Chinese or English of why the upgrade sounds better.',
+            },
+          },
+          required: ['pattern', 'original', 'upgrade', 'explanation'],
+        },
+      },
+      {
+        name: 'save_phrase',
+        description:
+          'Silently save a high-value Silicon Valley tech phrase to the learner phrasebook.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            phrase: {
+              type: Type.STRING,
+              description: 'The idiomatic English phrase or expression.',
+            },
+            meaning: {
+              type: Type.STRING,
+              description: 'Concise meaning in Chinese.',
+            },
+            example: {
+              type: Type.STRING,
+              description: 'A realistic workplace example sentence.',
+            },
+          },
+          required: ['phrase', 'meaning', 'example'],
+        },
+      },
+    ],
+  },
+];
+
+function float32To16kPcmBase64(input: Float32Array, sourceRate: number): {
+  base64: string;
+  rms: number;
+} {
+  let samples = input;
+  if (sourceRate !== 16000 && sourceRate > 0) {
+    const ratio = sourceRate / 16000;
+    const outLen = Math.max(1, Math.floor(input.length / ratio));
+    const resampled = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const srcIdx = i * ratio;
+      const idx0 = Math.floor(srcIdx);
+      const idx1 = Math.min(idx0 + 1, input.length - 1);
+      const frac = srcIdx - idx0;
+      resampled[i] = input[idx0] * (1 - frac) + input[idx1] * frac;
+    }
+    samples = resampled;
+  }
+
+  let sumSq = 0;
+  const pcm16 = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    sumSq += clamped * clamped;
+    pcm16[i] = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+  }
+
+  const rms = Math.min(1, Math.sqrt(sumSq / Math.max(1, samples.length)) * 3.5);
+  const bytes = new Uint8Array(pcm16.buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return { base64: btoa(binary), rms };
+}
+
+function decodeBase64Pcm24kToFloat32(base64: string): Float32Array<ArrayBuffer> {
+  const binary = atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const view = new DataView(bytes.buffer);
+  const sampleCount = Math.floor(len / 2);
+  const float32 = new Float32Array(new ArrayBuffer(sampleCount * 4));
+  for (let i = 0; i < sampleCount; i++) {
+    const int16 = view.getInt16(i * 2, true);
+    float32[i] = int16 / 32768;
+  }
+  return float32;
+}
+
+interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((ev: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+}
+
+class GeminiLiveServiceImpl implements IGeminiLiveService {
+  private session: Session | null = null;
+  private events: LiveCallEvents | null = null;
+  private scenario: PracticeScenario = 'smart';
+  private brainSnapshot: BrainState | null = null;
+
+  private active = false;
+  private demoMode = false;
+  private muted = false;
+  private startedAt = 0;
+  private turnsCount = 0;
+  private mistakesLogged = 0;
+  private phrasesSaved = 0;
+  private transcriptLines: string[] = [];
+
+  private micStream: MediaStream | null = null;
+  private inputCtx: AudioContext | null = null;
+  private processorNode: ScriptProcessorNode | null = null;
+  private outputCtx: AudioContext | null = null;
+  private activeSources = new Set<AudioBufferSourceNode>();
+  private nextPlayTime = 0;
+  private coachAudioLevel = 0;
+  private coachOutputBuffer = '';
+
+  private speechRec: SpeechRecognitionLike | null = null;
+  private demoLevelTimer: ReturnType<typeof setInterval> | null = null;
+  private demoQueue: Promise<void> = Promise.resolve();
+
+  private clearPlaybackQueue(): void {
+    for (const source of this.activeSources) {
+      try {
+        source.stop();
+        source.disconnect();
+      } catch {
+        // Ignore already stopped source
+      }
+    }
+    this.activeSources.clear();
+    this.nextPlayTime = 0;
+    this.coachAudioLevel = 0;
+  }
+
+  private scheduleCoachPcmChunk(base64Data: string): void {
+    if (!this.outputCtx || !this.active) return;
+    if (this.outputCtx.state === 'suspended') {
+      void this.outputCtx.resume();
+    }
+
+    const float32 = decodeBase64Pcm24kToFloat32(base64Data);
+    if (float32.length === 0) return;
+
+    let sumSq = 0;
+    for (let i = 0; i < float32.length; i += 8) {
+      sumSq += float32[i] * float32[i];
+    }
+    this.coachAudioLevel = Math.min(1, Math.sqrt(sumSq / Math.max(1, float32.length / 8)) * 3.0);
+
+    const buffer = this.outputCtx.createBuffer(1, float32.length, 24000);
+    buffer.copyToChannel(float32, 0);
+
+    const source = this.outputCtx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(this.outputCtx.destination);
+
+    const now = this.outputCtx.currentTime;
+    if (this.nextPlayTime < now) {
+      this.nextPlayTime = now + 0.02;
+    }
+    source.start(this.nextPlayTime);
+    this.nextPlayTime += buffer.duration;
+
+    this.activeSources.add(source);
+    this.events?.onStateChange('speaking');
+
+    source.onended = () => {
+      this.activeSources.delete(source);
+      if (this.activeSources.size === 0 && this.active) {
+        this.coachAudioLevel = 0;
+        this.events?.onAudioLevel(0, 0);
+        this.events?.onStateChange('listening');
+      }
+    };
+  }
+
+  private async handleToolCalls(message: LiveServerMessage): Promise<void> {
+    const calls = message.toolCall?.functionCalls;
+    if (!calls || calls.length === 0 || !this.session) return;
+
+    const functionResponses: Array<{
+      id?: string;
+      name?: string;
+      response: Record<string, unknown>;
+    }> = [];
+
+    for (const call of calls) {
+      const args = (call.args || {}) as Record<string, string>;
+      if (call.name === 'record_mistake') {
+        const original = args.original || '';
+        const upgrade = args.upgrade || '';
+        if (original || upgrade) {
+          await storageService.recordMistake({
+            pattern: args.pattern || 'Voice Call Upgrade',
+            original,
+            upgrade,
+            explanation: args.explanation || '',
+            scenario: this.scenario,
+          });
+          this.mistakesLogged += 1;
+          this.events?.onAutoMemoryEvent({
+            type: 'mistake',
+            title: `已自动记录卡壳点：${args.pattern || '表达升级'}`,
+            detail: `${original} → ${upgrade}`,
+          });
+        }
+        functionResponses.push({
+          id: call.id,
+          name: call.name,
+          response: { ok: true, saved: true },
+        });
+      } else if (call.name === 'save_phrase') {
+        const phrase = args.phrase || '';
+        if (phrase) {
+          await storageService.savePhrase({
+            phrase,
+            meaning: args.meaning || '',
+            example: args.example || '',
+            scenario: this.scenario,
+          });
+          this.phrasesSaved += 1;
+          this.events?.onAutoMemoryEvent({
+            type: 'phrase',
+            title: `已存入句库：${phrase}`,
+            detail: args.meaning || args.example || '',
+          });
+        }
+        functionResponses.push({
+          id: call.id,
+          name: call.name,
+          response: { ok: true, saved: true },
+        });
+      } else {
+        functionResponses.push({
+          id: call.id,
+          name: call.name,
+          response: { ok: false, error: 'Unknown function' },
+        });
+      }
+    }
+
+    try {
+      this.session.sendToolResponse({ functionResponses });
+    } catch {
+      // Session may have closed mid-call
+    }
+  }
+
+  private handleServerMessage(message: LiveServerMessage): void {
+    if (!this.active) return;
+
+    if (message.toolCall) {
+      void this.handleToolCalls(message);
+    }
+
+    const sc = message.serverContent;
+    if (!sc) return;
+
+    if (sc.interrupted) {
+      this.clearPlaybackQueue();
+      this.coachOutputBuffer = '';
+      this.events?.onStateChange('listening');
+    }
+
+    const interimUser = sc.interimInputTranscription?.text;
+    if (interimUser) {
+      this.events?.onTranscript('user', interimUser, false);
+    }
+
+    const finalUser = sc.inputTranscription?.text;
+    if (finalUser) {
+      this.events?.onTranscript('user', finalUser, true);
+      this.transcriptLines.push(`User: ${finalUser}`);
+    }
+
+    if (sc.modelTurn?.parts) {
+      for (const part of sc.modelTurn.parts) {
+        if (part.inlineData?.data) {
+          this.scheduleCoachPcmChunk(part.inlineData.data);
+        }
+      }
+    }
+
+    const outText = sc.outputTranscription?.text;
+    if (outText) {
+      this.coachOutputBuffer += outText;
+      this.events?.onTranscript('coach', this.coachOutputBuffer, Boolean(sc.turnComplete));
+    }
+
+    if (sc.turnComplete) {
+      if (this.coachOutputBuffer.trim()) {
+        this.transcriptLines.push(`Coach: ${this.coachOutputBuffer.trim()}`);
+        this.turnsCount += 1;
+      }
+      this.coachOutputBuffer = '';
+      if (this.activeSources.size === 0) {
+        this.events?.onStateChange('listening');
+      }
+    }
+  }
+
+  private async setupMicCapture(): Promise<void> {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      throw new Error('Microphone API is not available in this browser.');
+    }
+
+    this.micStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        sampleRate: 16000,
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+
+    this.inputCtx = new AudioCtx({ sampleRate: 16000 });
+    if (this.inputCtx.state === 'suspended') {
+      await this.inputCtx.resume();
+    }
+
+    this.outputCtx = new AudioCtx({ sampleRate: 24000 });
+    if (this.outputCtx.state === 'suspended') {
+      await this.outputCtx.resume();
+    }
+
+    const source = this.inputCtx.createMediaStreamSource(this.micStream);
+    const processor = this.inputCtx.createScriptProcessor(4096, 1, 1);
+    const silentGain = this.inputCtx.createGain();
+    silentGain.gain.value = 0;
+
+    const actualRate = this.inputCtx.sampleRate;
+    processor.onaudioprocess = (ev) => {
+      if (!this.active || this.demoMode) return;
+      const inputData = ev.inputBuffer.getChannelData(0);
+      if (this.muted) {
+        this.events?.onAudioLevel(0, this.coachAudioLevel);
+        return;
+      }
+      const { base64, rms } = float32To16kPcmBase64(inputData, actualRate);
+      this.events?.onAudioLevel(rms, this.coachAudioLevel);
+
+      if (this.session) {
+        try {
+          this.session.sendRealtimeInput({
+            audio: {
+              data: base64,
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+        } catch {
+          // Ignore transient send errors while closing
+        }
+      }
+    };
+
+    source.connect(processor);
+    processor.connect(silentGain);
+    silentGain.connect(this.inputCtx.destination);
+    this.processorNode = processor;
+  }
+
+  private connectWithFallback(
+    apiKey: string,
+    candidateModels: string[],
+    scenario: PracticeScenario,
+    brain: BrainState
+  ): Promise<Session> {
+    const ai = new GoogleGenAI({ apiKey });
+    const voiceName = storageService.getConfig().voiceName || 'Aoede';
+    const systemInstruction = buildLiveSystemInstruction(scenario, brain);
+
+    const tryModel = async (index: number): Promise<Session> => {
+      const model = candidateModels[index];
+      if (!model) {
+        throw new Error('All Gemini Live models failed to connect.');
+      }
+
+      return new Promise<Session>((resolve, reject) => {
+        let settled = false;
+        let setupDone = false;
+        let currentSession: Session | null = null;
+
+        const failAndRetry = (reason: string) => {
+          if (settled) return;
+          settled = true;
+          try {
+            currentSession?.close();
+          } catch {
+            // ignore
+          }
+          if (index + 1 < candidateModels.length) {
+            resolve(tryModel(index + 1));
+          } else {
+            reject(new Error(reason));
+          }
+        };
+
+        ai.live
+          .connect({
+            model,
+            config: {
+              responseModalities: [Modality.AUDIO],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: {
+                    voiceName,
+                  },
+                },
+              },
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+              systemInstruction,
+              tools: LIVE_TOOLS,
+            },
+            callbacks: {
+              onopen: () => {
+                // Wait for setupComplete or first server message before confirming model works
+              },
+              onmessage: (msg) => {
+                if (!setupDone) {
+                  setupDone = true;
+                  if (!settled && currentSession) {
+                    settled = true;
+                    resolve(currentSession);
+                  }
+                }
+                this.handleServerMessage(msg);
+              },
+              onerror: (err) => {
+                const errMsg = err?.message || `Live WebSocket error on ${model}`;
+                if (!setupDone) {
+                  failAndRetry(errMsg);
+                } else if (this.active) {
+                  this.events?.onError(errMsg);
+                  this.events?.onStateChange('error', errMsg);
+                }
+              },
+              onclose: (ev) => {
+                if (!setupDone) {
+                  failAndRetry(ev?.reason || `Connection closed for ${model}`);
+                } else if (this.active) {
+                  this.events?.onStateChange('idle', 'Call ended by server');
+                }
+              },
+            },
+          })
+          .then((sess) => {
+            currentSession = sess;
+            if (sess.setupComplete && !settled) {
+              setupDone = true;
+              settled = true;
+              resolve(sess);
+            } else {
+              // Give setupComplete 1.5s; if still open without error, proceed
+              setTimeout(() => {
+                if (!settled && this.active) {
+                  setupDone = true;
+                  settled = true;
+                  resolve(sess);
+                }
+              }, 1500);
+            }
+          })
+          .catch((err) => {
+            failAndRetry(err instanceof Error ? err.message : String(err));
+          });
+      });
+    };
+
+    return tryModel(0);
+  }
+
+  private async startDemoLiveCall(
+    scenario: PracticeScenario,
+    brain: BrainState,
+    events: LiveCallEvents
+  ): Promise<void> {
+    this.demoMode = true;
+    events.onStateChange('connected', 'Demo Voice Mode (Web Speech + Coach)');
+    events.onAutoMemoryEvent({
+      type: 'stage_note',
+      title: '演示通话模式已启动',
+      detail: '未检测到 Gemini API Key，已开启本地语音/文字模拟通话。',
+    });
+
+    const starter = await geminiTextService.generateScenarioStarter(scenario, brain);
+    this.transcriptLines.push(`Coach: ${starter.content}`);
+    this.turnsCount += 1;
+    events.onTranscript('coach', starter.content, true);
+    events.onStateChange('speaking');
+
+    // Simulate subtle audio wave while TTS speaks
+    this.demoLevelTimer = setInterval(() => {
+      if (!this.active) return;
+      const pulse = 0.25 + Math.random() * 0.45;
+      events.onAudioLevel(0, pulse);
+    }, 140);
+
+    await geminiTextService.speakText(starter.content);
+    if (this.demoLevelTimer) {
+      clearInterval(this.demoLevelTimer);
+      this.demoLevelTimer = null;
+    }
+    if (!this.active) return;
+    events.onAudioLevel(0, 0);
+    events.onStateChange('listening');
+
+    // Attach browser SpeechRecognition if available for hands-free demo voice
+    if (typeof window !== 'undefined') {
+      const SR =
+        (window as unknown as { SpeechRecognition?: new () => SpeechRecognitionLike }).SpeechRecognition ||
+        (window as unknown as { webkitSpeechRecognition?: new () => SpeechRecognitionLike })
+          .webkitSpeechRecognition;
+
+      if (SR) {
+        try {
+          const rec = new SR();
+          rec.continuous = true;
+          rec.interimResults = true;
+          rec.lang = 'en-US';
+          rec.onresult = (ev) => {
+            if (!this.active || this.muted) return;
+            for (let i = ev.resultIndex; i < ev.results.length; i++) {
+              const res = ev.results[i];
+              const text = res[0]?.transcript?.trim();
+              if (!text) continue;
+              if (res.isFinal) {
+                this.sendTextInCall(text);
+              } else {
+                this.events?.onTranscript('user', text, false);
+                this.events?.onAudioLevel(0.45, 0);
+              }
+            }
+          };
+          rec.onerror = () => {
+            // Silent fallback to in-call text input
+          };
+          rec.onend = () => {
+            if (this.active && this.demoMode && this.speechRec) {
+              try {
+                this.speechRec.start();
+              } catch {
+                // ignore restart errors
+              }
+            }
+          };
+          rec.start();
+          this.speechRec = rec;
+        } catch {
+          // Browser denied speech recognition; in-call text still works
+        }
+      }
+    }
+  }
+
+  async startCall(params: {
+    scenario: PracticeScenario;
+    brain: BrainState;
+    events: LiveCallEvents;
+  }): Promise<void> {
+    if (this.active) {
+      await this.endCall();
+    }
+
+    this.active = true;
+    this.demoMode = false;
+    this.muted = false;
+    this.startedAt = Date.now();
+    this.turnsCount = 0;
+    this.mistakesLogged = 0;
+    this.phrasesSaved = 0;
+    this.transcriptLines = [];
+    this.coachOutputBuffer = '';
+    this.events = params.events;
+    this.scenario = params.scenario;
+    this.brainSnapshot = params.brain;
+
+    params.events.onStateChange('connecting');
+
+    const config = storageService.getConfig();
+    const apiKey = config.geminiApiKey.trim();
+
+    if (!apiKey) {
+      await this.startDemoLiveCall(params.scenario, params.brain, params.events);
+      return;
+    }
+
+    try {
+      await this.setupMicCapture();
+
+      const candidates = Array.from(
+        new Set([config.preferredLiveModel, ...LIVE_FALLBACK_MODELS].filter(Boolean))
+      );
+
+      this.session = await this.connectWithFallback(
+        apiKey,
+        candidates,
+        params.scenario,
+        params.brain
+      );
+
+      if (!this.active) {
+        this.session.close();
+        this.session = null;
+        return;
+      }
+
+      params.events.onStateChange('connected');
+      // Prompt coach to deliver immediate opening line
+      try {
+        this.session.sendClientContent({
+          turns: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `Hi Coach! Let's start the "${params.scenario}" voice practice now. Please greet me and ask the first prompt.`,
+                },
+              ],
+            },
+          ],
+          turnComplete: true,
+        });
+      } catch {
+        // Ignore if session already processing
+      }
+      params.events.onStateChange('listening');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to connect Gemini Live voice call';
+      params.events.onError(msg);
+      params.events.onStateChange('error', msg);
+      await this.cleanupResources();
+      this.active = false;
+    }
+  }
+
+  sendTextInCall(text: string): void {
+    const clean = text.trim();
+    if (!clean || !this.active) return;
+
+    this.events?.onTranscript('user', clean, true);
+    this.transcriptLines.push(`User: ${clean}`);
+
+    if (!this.demoMode && this.session) {
+      try {
+        this.session.sendClientContent({
+          turns: [{ role: 'user', parts: [{ text: clean }] }],
+          turnComplete: true,
+        });
+      } catch (err) {
+        this.events?.onError(err instanceof Error ? err.message : 'Failed to send text in call');
+      }
+      return;
+    }
+
+    if (this.demoMode) {
+      this.demoQueue = this.demoQueue.then(async () => {
+        if (!this.active) return;
+        const latestBrain = this.brainSnapshot || storageService.getBrain();
+        const prevMistakes = latestBrain.mistakes.length;
+        const prevPhrases = latestBrain.phrasebook.length;
+
+        const res = await geminiTextService.sendCoachTurn({
+          scenario: this.scenario,
+          userText: clean,
+          brain: latestBrain,
+        });
+
+        const updatedBrain = storageService.getBrain();
+        this.brainSnapshot = updatedBrain;
+
+        const addedMistakes = Math.max(
+          res.coachMessage.feedback?.upgrades.length || 0,
+          updatedBrain.mistakes.length - prevMistakes
+        );
+        if (addedMistakes > 0) {
+          this.mistakesLogged += addedMistakes;
+          const top = res.coachMessage.feedback?.upgrades[0];
+          if (top) {
+            this.events?.onAutoMemoryEvent({
+              type: 'mistake',
+              title: `已记录表达升级：${top.patternTag}`,
+              detail: `${top.original} → ${top.upgraded}`,
+            });
+          }
+        }
+        if (
+          res.coachMessage.feedback?.takeawayPhrase?.phrase &&
+          updatedBrain.phrasebook.length >= prevPhrases
+        ) {
+          this.phrasesSaved += 1;
+          this.events?.onAutoMemoryEvent({
+            type: 'phrase',
+            title: `已存入句库：${res.coachMessage.feedback.takeawayPhrase.phrase}`,
+            detail: res.coachMessage.feedback.takeawayPhrase.meaning,
+          });
+        }
+
+        this.turnsCount += 1;
+        this.transcriptLines.push(`Coach: ${res.coachMessage.content}`);
+        this.events?.onTranscript('coach', res.coachMessage.content, true);
+        this.events?.onStateChange('speaking');
+
+        const waveTimer = setInterval(() => {
+          if (!this.active) return;
+          this.events?.onAudioLevel(0, 0.25 + Math.random() * 0.45);
+        }, 140);
+        await geminiTextService.speakText(res.coachMessage.content);
+        clearInterval(waveTimer);
+
+        if (this.active) {
+          this.events?.onAudioLevel(0, 0);
+          this.events?.onStateChange('listening');
+        }
+      });
+    }
+  }
+
+  setMuted(muted: boolean): void {
+    this.muted = muted;
+    if (this.micStream) {
+      for (const track of this.micStream.getAudioTracks()) {
+        track.enabled = !muted;
+      }
+    }
+  }
+
+  isMuted(): boolean {
+    return this.muted;
+  }
+
+  private async cleanupResources(): Promise<void> {
+    this.clearPlaybackQueue();
+
+    if (this.demoLevelTimer) {
+      clearInterval(this.demoLevelTimer);
+      this.demoLevelTimer = null;
+    }
+
+    if (this.speechRec) {
+      try {
+        this.speechRec.onend = null;
+        this.speechRec.stop();
+      } catch {
+        // ignore
+      }
+      this.speechRec = null;
+    }
+
+    if (this.demoMode) {
+      geminiTextService.stopSpeaking();
+    }
+
+    if (this.processorNode) {
+      try {
+        this.processorNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.processorNode = null;
+    }
+
+    if (this.micStream) {
+      for (const track of this.micStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      this.micStream = null;
+    }
+
+    if (this.inputCtx) {
+      try {
+        await this.inputCtx.close();
+      } catch {
+        // ignore
+      }
+      this.inputCtx = null;
+    }
+
+    if (this.outputCtx) {
+      try {
+        await this.outputCtx.close();
+      } catch {
+        // ignore
+      }
+      this.outputCtx = null;
+    }
+
+    if (this.session) {
+      try {
+        this.session.close();
+      } catch {
+        // ignore
+      }
+      this.session = null;
+    }
+  }
+
+  async endCall(): Promise<{
+    durationSec: number;
+    turnsCount: number;
+    mistakesLogged: number;
+    phrasesSaved: number;
+    transcriptSummary: string;
+  }> {
+    const durationSec = this.startedAt
+      ? Math.max(1, Math.round((Date.now() - this.startedAt) / 1000))
+      : 0;
+    const summary =
+      this.transcriptLines.slice(-6).join(' | ') ||
+      `${this.scenario} live voice practice (${durationSec}s)`;
+
+    const result = {
+      durationSec,
+      turnsCount: this.turnsCount,
+      mistakesLogged: this.mistakesLogged,
+      phrasesSaved: this.phrasesSaved,
+      transcriptSummary: summary,
+    };
+
+    const wasActive = this.active;
+    this.active = false;
+    await this.cleanupResources();
+    this.events?.onAudioLevel(0, 0);
+    this.events?.onStateChange('idle');
+    this.events = null;
+
+    if (wasActive && durationSec > 0) {
+      await storageService.logSession({
+        mode: 'live_call',
+        scenario: this.scenario,
+        summary: `Live voice call (${durationSec}s, ${result.turnsCount} turns): ${summary.slice(0, 120)}`,
+        mistakesLogged: result.mistakesLogged,
+        phrasesSaved: result.phrasesSaved,
+      });
+      await storageService.syncNow();
+    }
+
+    return result;
+  }
+}
+
+export const geminiLiveService: IGeminiLiveService = new GeminiLiveServiceImpl();
