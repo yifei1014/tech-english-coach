@@ -17,7 +17,7 @@ const DEFAULT_GITHUB_REPO = 'yifei1014/tech-english-coach-brain';
 
 const DEFAULT_CONFIG: AppConfig = {
   geminiApiKey: '',
-  preferredTextModel: 'gemini-3.8-flash',
+  preferredTextModel: 'gemini-3.5-flash-lite',
   preferredLiveModel: 'gemini-4-live',
   voiceName: 'Aoede',
   githubToken: '',
@@ -35,7 +35,7 @@ function sanitizeTextModel(model?: string): string {
       trimmed
     )
   ) {
-    return 'gemini-3.8-flash';
+    return 'gemini-3.5-flash-lite';
   }
   return trimmed;
 }

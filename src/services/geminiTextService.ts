@@ -17,11 +17,11 @@ import {
 import { storageService } from './storageService';
 
 const PREFERRED_TEXT_ORDER = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
   'gemini-3.8-flash',
   'gemini-4-hydrogen',
-  'gemini-3.5-flash-lite',
   'gemini-3.6-flash',
-  'gemini-3.1-flash-lite',
   'gemini-4-neon',
   'gemini-3-flash-preview',
 ];
@@ -41,6 +41,86 @@ const PREFERRED_TTS_ORDER = [
 ];
 
 const discoveredTextModelsCache = new Map<string, string[]>();
+
+function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMsg: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(timeoutMsg));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function hasInlineAudio(contents: unknown): boolean {
+  if (!Array.isArray(contents)) return false;
+  return contents.some((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const parts = (item as { parts?: unknown }).parts;
+    if (!Array.isArray(parts)) return false;
+    return parts.some((p) =>
+      Boolean(p && typeof p === 'object' && 'inlineData' in p && (p as { inlineData?: unknown }).inlineData)
+    );
+  });
+}
+
+function getErrorText(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
+}
+
+function mapFastFailError(err: unknown): Error | null {
+  const msg = getErrorText(err).toLowerCase();
+  if (
+    msg.includes('401') ||
+    msg.includes('403') ||
+    msg.includes('api key') ||
+    msg.includes('api_key') ||
+    msg.includes('permission')
+  ) {
+    return new Error('Gemini API Key 无效或无权限，请在「我的/同步」重新验证。');
+  }
+  if (
+    msg.includes('429') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('quota')
+  ) {
+    return new Error('Gemini API 触发限流或额度不足 (429)，请稍等几秒再试。');
+  }
+  if (
+    msg.includes('failed to fetch') ||
+    msg.includes('load failed') ||
+    msg.includes('networkerror') ||
+    msg.includes('超时') ||
+    msg.includes('abort')
+  ) {
+    return new Error('无法连接 Gemini 服务器（超时或网络受阻），请检查手机网络/代理。');
+  }
+  return null;
+}
+
+function isModelNotFoundError(err: unknown): boolean {
+  const msg = getErrorText(err).toLowerCase();
+  return (
+    msg.includes('404') ||
+    msg.includes('not_found') ||
+    msg.includes('not found') ||
+    msg.includes('no longer available')
+  );
+}
 
 const STAGE_DESCRIPTIONS: Record<number, string> = {
   1: 'Stage 1 — 去中式化与流利骨架 (Replace literal Chinglish with natural tech verbs; answer smoothly in 3–5 sentences).',
@@ -466,7 +546,7 @@ class GeminiTextServiceImpl implements IGeminiTextService {
         valid: false,
         textModels: [],
         liveModels: [],
-        recommendedTextModel: 'gemini-3.8-flash',
+        recommendedTextModel: 'gemini-3.5-flash-lite',
         recommendedLiveModel: 'gemini-4-live',
         error: 'API Key cannot be empty.',
       };
@@ -482,7 +562,7 @@ class GeminiTextServiceImpl implements IGeminiTextService {
           valid: false,
           textModels: [],
           liveModels: [],
-          recommendedTextModel: 'gemini-3.8-flash',
+          recommendedTextModel: 'gemini-3.5-flash-lite',
           recommendedLiveModel: 'gemini-4-live',
           error: `Gemini API rejected key (${res.status}): ${errBody.slice(0, 140)}`,
         };
@@ -526,7 +606,7 @@ class GeminiTextServiceImpl implements IGeminiTextService {
       const recommendedTextModel = pickBestModel(
         textModels,
         PREFERRED_TEXT_ORDER,
-        'gemini-3.8-flash'
+        'gemini-3.5-flash-lite'
       );
       const recommendedLiveModel = pickBestModel(
         liveModels,
@@ -552,7 +632,7 @@ class GeminiTextServiceImpl implements IGeminiTextService {
         valid: false,
         textModels: [],
         liveModels: [],
-        recommendedTextModel: 'gemini-3.8-flash',
+        recommendedTextModel: 'gemini-3.5-flash-lite',
         recommendedLiveModel: 'gemini-4-live',
         error: err instanceof Error ? err.message : 'Network error while verifying Gemini key.',
       };
@@ -563,18 +643,31 @@ class GeminiTextServiceImpl implements IGeminiTextService {
     modelName: string,
     systemInstruction: string,
     contents: unknown,
-    responseSchema: unknown
+    responseSchema: unknown,
+    options?: {
+      maxOutputTokens?: number;
+      preferFastModel?: boolean;
+    }
   ): Promise<T> {
     const apiKey = storageService.getConfig().geminiApiKey.trim();
     const ai = new GoogleGenAI({ apiKey });
 
+    const seedModels =
+      options?.preferFastModel && modelName === 'gemini-3.8-flash'
+        ? ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-4-hydrogen']
+        : [modelName, 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+
     const candidates = Array.from(
       new Set(
-        [modelName, ...PREFERRED_TEXT_ORDER].filter(
-          (m) => Boolean(m) && !/^gemini-(1\.|2\.0|2\.5)/i.test(m)
-        )
+        seedModels.filter((m) => Boolean(m) && !/^gemini-(1\.|2\.0|2\.5)/i.test(m))
       )
-    );
+    ).slice(0, 3);
+
+    const isAudio = hasInlineAudio(contents);
+    const timeoutMs = isAudio ? 20000 : 15000;
+    const timeoutMsg = isAudio
+      ? '请求超时（20秒），请检查手机网络或代理能否访问 Google API'
+      : '请求超时（15秒），请检查手机网络或代理能否访问 Google API';
 
     const tried = new Set<string>();
     let lastError: unknown = null;
@@ -587,27 +680,51 @@ class GeminiTextServiceImpl implements IGeminiTextService {
         candidate.startsWith('gemini-4') ||
         candidate.startsWith('gemini-3.6');
 
-      const config: Record<string, unknown> = {
-        systemInstruction,
-        responseMimeType: 'application/json',
-        responseSchema: responseSchema as never,
-      };
-      if (needsThinkingLow) {
-        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-      }
+      const invoke = async (useThinkingLow: boolean): Promise<T> => {
+        const config: Record<string, unknown> = {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: responseSchema as never,
+        };
+        if (options?.maxOutputTokens) {
+          config.maxOutputTokens = options.maxOutputTokens;
+        }
+        if (useThinkingLow) {
+          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        }
 
-      const response = await ai.models.generateContent({
-        model: candidate,
-        contents: contents as never,
-        config: config as never,
-      });
-      const text = response.text;
-      if (!text) throw new Error('Empty response from Gemini');
-      const parsed = JSON.parse(text) as T;
-      if (candidate !== storageService.getConfig().preferredTextModel) {
-        storageService.saveConfig({ preferredTextModel: candidate });
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model: candidate,
+            contents: contents as never,
+            config: config as never,
+          }),
+          timeoutMs,
+          timeoutMsg
+        );
+        const text = response.text;
+        if (!text) throw new Error('Empty response from Gemini');
+        const parsed = JSON.parse(text) as T;
+        if (candidate !== storageService.getConfig().preferredTextModel) {
+          storageService.saveConfig({ preferredTextModel: candidate });
+        }
+        return parsed;
+      };
+
+      try {
+        return await invoke(needsThinkingLow);
+      } catch (err) {
+        const msg = getErrorText(err).toLowerCase();
+        const status = (err as { status?: number })?.status;
+        if (
+          needsThinkingLow &&
+          (status === 400 || msg.includes('400')) &&
+          (msg.includes('thinking') || msg.includes('schema'))
+        ) {
+          return await invoke(false);
+        }
+        throw err;
       }
-      return parsed;
     };
 
     for (const candidate of candidates) {
@@ -615,33 +732,35 @@ class GeminiTextServiceImpl implements IGeminiTextService {
         return await tryCandidate(candidate);
       } catch (err) {
         lastError = err;
-        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-        if (msg.includes('api key') || msg.includes('401') || msg.includes('403')) {
-          throw err;
+        const fastFail = mapFastFailError(err);
+        if (fastFail) {
+          throw fastFail;
         }
-        if (
-          msg.includes('404') ||
-          msg.includes('not_found') ||
-          msg.includes('not found') ||
-          msg.includes('no longer available')
-        ) {
+        if (isModelNotFoundError(err)) {
           sawNotFound = true;
+          continue;
         }
+        throw err instanceof Error ? err : new Error(getErrorText(err));
       }
     }
 
     if (sawNotFound) {
-      const discovered = await discoverTextModels(apiKey);
+      const discovered = (await discoverTextModels(apiKey))
+        .filter((candidate) => !tried.has(candidate))
+        .slice(0, 2);
       for (const candidate of discovered) {
-        if (tried.has(candidate)) continue;
         try {
           return await tryCandidate(candidate);
         } catch (err) {
           lastError = err;
-          const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-          if (msg.includes('api key') || msg.includes('401') || msg.includes('403')) {
-            throw err;
+          const fastFail = mapFastFailError(err);
+          if (fastFail) {
+            throw fastFail;
           }
+          if (isModelNotFoundError(err)) {
+            continue;
+          }
+          throw err instanceof Error ? err : new Error(getErrorText(err));
         }
       }
     }
@@ -786,7 +905,8 @@ class GeminiTextServiceImpl implements IGeminiTextService {
       config.preferredTextModel,
       buildCoachSystemPrompt(params.scenario, params.brain),
       [{ role: 'user', parts: promptParts }],
-      turnSchema
+      turnSchema,
+      { maxOutputTokens: 700, preferFastModel: true }
     );
 
     const upgrades = (parsed.upgrades || []).slice(0, 2);
@@ -886,18 +1006,23 @@ class GeminiTextServiceImpl implements IGeminiTextService {
 
     const config = storageService.getConfig();
     try {
-      const parsed = await this.runStructuredGenerate<{
-        reply: string;
-        followUpHint?: string;
-      }>(
-        config.preferredTextModel,
-        buildCoachSystemPrompt(scenario, brain),
-        `Generate a warm, crisp 2–3 sentence session starter for the "${scenario}" scenario. ${
-          activeWeak
-            ? `If natural, weave in a 15-second warm-up recall for their active weak spot: "${activeWeak.original}" -> "${activeWeak.upgrade}".`
-            : ''
-        } End with ONE clear prompt so the learner can reply immediately.`,
-        starterSchema
+      const parsed = await withTimeout(
+        this.runStructuredGenerate<{
+          reply: string;
+          followUpHint?: string;
+        }>(
+          config.preferredTextModel,
+          buildCoachSystemPrompt(scenario, brain),
+          `Generate a warm, crisp 2–3 sentence session starter for the "${scenario}" scenario. ${
+            activeWeak
+              ? `If natural, weave in a 15-second warm-up recall for their active weak spot: "${activeWeak.original}" -> "${activeWeak.upgrade}".`
+              : ''
+          } End with ONE clear prompt so the learner can reply immediately.`,
+          starterSchema,
+          { maxOutputTokens: 700, preferFastModel: true }
+        ),
+        10000,
+        'Scenario starter timeout'
       );
 
       return {
@@ -1070,25 +1195,29 @@ Rewrite the draft into crisp, natural, high-impact tech English. Provide:
           return;
         }
         try {
-          const response = await ai.models.generateContent({
-            model: ttsModel,
-            contents: [
-              {
-                role: 'user',
-                parts: [{ text: 'Read naturally in clear conversational English: ' + clean }],
-              },
-            ],
-            config: {
-              responseModalities: ['AUDIO'],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: {
-                    voiceName: config.voiceName || 'Aoede',
+          const response = await withTimeout(
+            ai.models.generateContent({
+              model: ttsModel,
+              contents: [
+                {
+                  role: 'user',
+                  parts: [{ text: 'Read naturally in clear conversational English: ' + clean }],
+                },
+              ],
+              config: {
+                responseModalities: ['AUDIO'],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: {
+                      voiceName: config.voiceName || 'Aoede',
+                    },
                   },
                 },
               },
-            },
-          });
+            }),
+            10000,
+            'TTS timeout'
+          );
 
           if (this.speakGeneration !== myGen) {
             return;
@@ -1106,19 +1235,24 @@ Rewrite the draft into crisp, natural, high-impact tech English. Provide:
           if (this.speakGeneration !== myGen) {
             return;
           }
-          const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-          if (
-            msg.includes('404') ||
-            msg.includes('not_found') ||
-            msg.includes('not found') ||
-            msg.includes('no longer available')
-          ) {
+          const msg = getErrorText(err).toLowerCase();
+          if (isModelNotFoundError(err)) {
             this.failedTtsModels.add(ttsModel);
             if (this.workingTtsModel === ttsModel) {
               this.workingTtsModel = null;
             }
           }
-          if (msg.includes('api key') || msg.includes('401') || msg.includes('403')) {
+          if (
+            msg.includes('api key') ||
+            msg.includes('401') ||
+            msg.includes('403') ||
+            msg.includes('429') ||
+            msg.includes('timeout') ||
+            msg.includes('超时') ||
+            msg.includes('failed to fetch') ||
+            msg.includes('load failed') ||
+            msg.includes('networkerror')
+          ) {
             break;
           }
         }

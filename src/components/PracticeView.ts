@@ -53,6 +53,34 @@ function formatTimeShort(iso: string): string {
   }
 }
 
+function formatFriendlyError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+
+  let extracted = trimmed;
+  const jsonStart = trimmed.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(jsonStart)) as {
+        error?: { message?: string };
+        message?: string;
+      };
+      if (parsed?.error?.message) {
+        extracted = parsed.error.message;
+      } else if (parsed?.message) {
+        extracted = parsed.message;
+      }
+    } catch {
+      // Keep original text if not JSON
+    }
+  }
+
+  const singleLine = extracted.replace(/\s+/g, ' ').trim();
+  if (!singleLine) return fallback;
+  return singleLine.length > 160 ? `${singleLine.slice(0, 157)}...` : singleLine;
+}
+
 export class PracticeView {
   private container: HTMLElement;
   private onStartCall: (scenario: PracticeScenario) => void;
@@ -324,7 +352,7 @@ export class PracticeView {
         <div class="msg-row msg-row--coach">
           <div class="msg-bubble msg-bubble--coach">
             <div class="msg-coach-label">Tech Coach</div>
-            <div style="color: var(--ink-muted); font-size: 0.875rem;">正在分析表达并生成升级建议...</div>
+            <div style="color: var(--ink-muted); font-size: 0.875rem;">正在分析表达并生成升级建议... <span style="font-size: 0.75rem; opacity: 0.72;">（超时自动取消）</span></div>
           </div>
         </div>
       `);
@@ -529,7 +557,18 @@ export class PracticeView {
         }
       });
     } catch (err) {
-      this.onToast(err instanceof Error ? err.message : '发送失败，请重试');
+      const friendlyMsg = formatFriendlyError(err, '发送失败，请重试');
+      this.onToast(friendlyMsg);
+      await storageService.updateBrain((draft) => {
+        draft.chatHistory.push({
+          id: `err-${Date.now()}`,
+          role: 'system',
+          modality: 'text',
+          content: `⚠️ 发送失败：${friendlyMsg}`,
+          timestamp: new Date().toISOString(),
+          scenario: this.selectedScenario,
+        });
+      });
     } finally {
       this.isSending = false;
       this.renderMessages(storageService.getBrain());
@@ -678,7 +717,22 @@ export class PracticeView {
       this.renderMessages(storageService.getBrain());
       void geminiTextService.speakText(response.coachMessage.content).catch(() => {});
     } catch (err) {
-      this.onToast(err instanceof Error ? err.message : '语音发送失败');
+      const friendlyMsg = formatFriendlyError(err, '语音发送失败');
+      this.onToast(friendlyMsg);
+      await storageService.updateBrain((draft) => {
+        const target = draft.chatHistory.find((m) => m.id === userMsgId);
+        if (target && target.content === '（正在转写语音内容...）') {
+          target.content = `语音回答（${durationSec}s，发送失败）`;
+        }
+        draft.chatHistory.push({
+          id: `err-${Date.now()}`,
+          role: 'system',
+          modality: 'text',
+          content: `⚠️ 发送失败：${friendlyMsg}`,
+          timestamp: new Date().toISOString(),
+          scenario: this.selectedScenario,
+        });
+      });
     } finally {
       this.isSending = false;
       this.renderMessages(storageService.getBrain());
