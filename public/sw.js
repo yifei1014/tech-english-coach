@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tech-english-coach-v1';
+const CACHE_NAME = 'tec-shell-v2';
 
 const SHOULD_SKIP_CACHE = (url) => {
   if (url.pathname.startsWith('/api/')) return true;

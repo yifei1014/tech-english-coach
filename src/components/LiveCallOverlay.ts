@@ -1,3 +1,4 @@
+import { playConnectChime, unlockMobileAudio } from '../services/audioUnlock';
 import { geminiLiveService } from '../services/geminiLiveService';
 import { storageService } from '../services/storageService';
 import type { LiveConnectionState, PracticeScenario } from '../types';
@@ -137,6 +138,7 @@ export class LiveCallOverlay {
   }
 
   private mountDom(): void {
+    const hasGeminiKey = Boolean(storageService.getConfig().geminiApiKey.trim());
     const overlay = document.createElement('section');
     overlay.id = 'live-call-overlay';
     overlay.className = 'live-overlay';
@@ -150,7 +152,10 @@ export class LiveCallOverlay {
           <div class="live-overlay__scenario">${escapeHtml(SCENARIO_TITLES[this.currentScenario])}</div>
           <div id="live-call-state" class="live-overlay__state">连接中...</div>
         </div>
-        <div id="live-call-timer" class="live-overlay__timer">00:00</div>
+        <div class="live-overlay__header-actions">
+          <button id="btn-live-sound-test" class="live-sound-test-btn" type="button">🔊 测试/解锁声音</button>
+          <div id="live-call-timer" class="live-overlay__timer">00:00</div>
+        </div>
       </header>
 
       <div id="live-call-stage" class="live-overlay__stage">
@@ -159,6 +164,11 @@ export class LiveCallOverlay {
       </div>
 
       <div id="live-subtitles-drawer" class="live-subtitles" style="display: ${this.showSubtitles ? 'flex' : 'none'}">
+        ${
+          !hasGeminiKey
+            ? `<div id="live-demo-banner" class="live-demo-banner">当前尚未填写 Gemini API Key（正在使用手机系统合成音演示）。前往「我的/同步」填入 Key 即可开启真人级 Gemini Live 实时语音。</div>`
+            : ''
+        }
         <div id="live-subtitles-log" class="live-subtitles__log">
           <div class="live-subtitles__line--user">通话已接入，开口即可对话（支持随时打断）。</div>
         </div>
@@ -198,6 +208,12 @@ export class LiveCallOverlay {
     this.muteBtnEl = overlay.querySelector<HTMLButtonElement>('#btn-live-mute');
     this.ccBtnEl = overlay.querySelector<HTMLButtonElement>('#btn-live-subtitles');
     this.hangupBtnEl = overlay.querySelector<HTMLButtonElement>('#btn-live-hangup');
+
+    overlay.querySelector<HTMLButtonElement>('#btn-live-sound-test')?.addEventListener('click', () => {
+      unlockMobileAudio('play-and-record');
+      playConnectChime();
+      this.onToast('扬声器已解锁（iPhone 请留意侧边静音键或调大媒体音量）');
+    });
 
     this.muteBtnEl?.addEventListener('click', () => this.toggleMute());
     this.ccBtnEl?.addEventListener('click', () => this.toggleSubtitles());

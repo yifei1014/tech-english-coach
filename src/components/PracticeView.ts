@@ -1,3 +1,4 @@
+import { unlockMobileAudio } from '../services/audioUnlock';
 import { geminiTextService } from '../services/geminiTextService';
 import { storageService } from '../services/storageService';
 import type { BrainState, ChatMessage, PracticeScenario } from '../types';
@@ -204,18 +205,27 @@ export class PracticeView {
     }
 
     this.sendBtnEl?.addEventListener('click', () => void this.handleSendText());
-    this.micBtnEl?.addEventListener('click', () => void this.handleMicToggle());
+    this.micBtnEl?.addEventListener('click', () => {
+      unlockMobileAudio('play-and-record');
+      void this.handleMicToggle();
+    });
 
     this.container
       .querySelector('#btn-practice-rec-cancel')
       ?.addEventListener('click', () => this.stopMediaRecording(true));
     this.container
       .querySelector('#btn-practice-rec-send')
-      ?.addEventListener('click', () => this.stopMediaRecording(false));
+      ?.addEventListener('click', () => {
+        unlockMobileAudio('play-and-record');
+        this.stopMediaRecording(false);
+      });
 
     this.container
       .querySelector('#btn-practice-live-call')
-      ?.addEventListener('click', () => this.onStartCall(this.selectedScenario));
+      ?.addEventListener('click', () => {
+        unlockMobileAudio('play-and-record');
+        this.onStartCall(this.selectedScenario);
+      });
 
     // Delegated actions inside chat stream (speak, save phrase, log mistake)
     this.streamEl?.addEventListener('click', (e) => {
@@ -226,6 +236,7 @@ export class PracticeView {
       if (action === 'speak') {
         const text = btn.dataset.text || '';
         if (text) {
+          unlockMobileAudio('playback');
           void geminiTextService.speakText(text).catch((err) => {
             this.onToast(err instanceof Error ? err.message : '语音播放失败');
           });
@@ -662,6 +673,10 @@ export class PracticeView {
           draft.chatHistory.push(response.coachMessage);
         }
       });
+
+      this.isSending = false;
+      this.renderMessages(storageService.getBrain());
+      void geminiTextService.speakText(response.coachMessage.content).catch(() => {});
     } catch (err) {
       this.onToast(err instanceof Error ? err.message : '语音发送失败');
     } finally {

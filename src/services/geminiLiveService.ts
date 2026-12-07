@@ -12,15 +12,78 @@ import type {
   LiveCallEvents,
   PracticeScenario,
 } from '../types';
+import {
+  decodePcm16Base64ToFloat32,
+  getSharedAudioContext,
+  playConnectChime,
+  unlockMobileAudio,
+} from './audioUnlock';
 import { geminiTextService } from './geminiTextService';
 import { storageService } from './storageService';
 
-const LIVE_FALLBACK_MODELS = [
+const LIVE_PREFERRED_PREFIXES = [
+  'gemini-2.5-flash-native-audio',
+  'gemini-live-2.5-flash',
+  'gemini-3.1-flash-live',
   'gemini-3.8-live',
-  'gemini-3.1-flash-live-preview',
+  'gemini-2.0-flash-live',
+];
+
+const LIVE_FALLBACK_MODELS = [
   'gemini-2.5-flash-native-audio-preview-12-2025',
+  'gemini-live-2.5-flash-preview',
+  'gemini-3.1-flash-live-preview',
+  'gemini-3.8-live',
   'gemini-2.0-flash-live-001',
 ];
+
+const discoveredLiveModelsCache = new Map<string, string[]>();
+
+function rankLiveModels(models: string[]): string[] {
+  const unique = Array.from(new Set(models.filter(Boolean)));
+  return unique.sort((a, b) => {
+    const idxA = LIVE_PREFERRED_PREFIXES.findIndex((p) => a.startsWith(p));
+    const idxB = LIVE_PREFERRED_PREFIXES.findIndex((p) => b.startsWith(p));
+    const rankA = idxA === -1 ? 999 : idxA;
+    const rankB = idxB === -1 ? 999 : idxB;
+    if (rankA !== rankB) return rankA - rankB;
+    return a.localeCompare(b);
+  });
+}
+
+async function discoverLiveModels(apiKey: string): Promise<string[]> {
+  const cached = discoveredLiveModelsCache.get(apiKey);
+  if (cached) return cached;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+      { signal: controller.signal }
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      models?: Array<{
+        name: string;
+        supportedGenerationMethods?: string[];
+      }>;
+    };
+    const discovered = rankLiveModels(
+      (data.models || [])
+        .filter((m) => m.supportedGenerationMethods?.includes('bidiGenerateContent'))
+        .map((m) => m.name.replace(/^models\//, ''))
+    );
+    if (discovered.length > 0) {
+      discoveredLiveModelsCache.set(apiKey, discovered);
+    }
+    return discovered;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function buildLiveSystemInstruction(scenario: PracticeScenario, brain: BrainState): string {
   const activeMistakes = brain.mistakes
@@ -167,23 +230,6 @@ function float32To16kPcmBase64(input: Float32Array, sourceRate: number): {
   return { base64: btoa(binary), rms };
 }
 
-function decodeBase64Pcm24kToFloat32(base64: string): Float32Array<ArrayBuffer> {
-  const binary = atob(base64);
-  const len = binary.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  const view = new DataView(bytes.buffer);
-  const sampleCount = Math.floor(len / 2);
-  const float32 = new Float32Array(new ArrayBuffer(sampleCount * 4));
-  for (let i = 0; i < sampleCount; i++) {
-    const int16 = view.getInt16(i * 2, true);
-    float32[i] = int16 / 32768;
-  }
-  return float32;
-}
-
 interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
@@ -211,9 +257,11 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
   private transcriptLines: string[] = [];
 
   private micStream: MediaStream | null = null;
-  private inputCtx: AudioContext | null = null;
+  private micSourceNode: MediaStreamAudioSourceNode | null = null;
   private processorNode: ScriptProcessorNode | null = null;
-  private outputCtx: AudioContext | null = null;
+  private silentGainNode: GainNode | null = null;
+  private micSendAllowedAt = 0;
+
   private activeSources = new Set<AudioBufferSourceNode>();
   private nextPlayTime = 0;
   private coachAudioLevel = 0;
@@ -226,6 +274,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
   private clearPlaybackQueue(): void {
     for (const source of this.activeSources) {
       try {
+        source.onended = null;
         source.stop();
         source.disconnect();
       } catch {
@@ -237,14 +286,33 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     this.coachAudioLevel = 0;
   }
 
-  private scheduleCoachPcmChunk(base64Data: string): void {
-    if (!this.outputCtx || !this.active) return;
-    if (this.outputCtx.state === 'suspended') {
-      void this.outputCtx.resume();
+  private scheduleCoachPcmChunk(base64Data: string, mimeType?: string): void {
+    if (!this.active) return;
+
+    let ctx: AudioContext;
+    try {
+      ctx = getSharedAudioContext();
+    } catch {
+      return;
     }
 
-    const float32 = decodeBase64Pcm24kToFloat32(base64Data);
+    if (ctx.state !== 'running') {
+      void ctx.resume().catch(() => {});
+    }
+
+    const float32 = decodePcm16Base64ToFloat32(base64Data);
     if (float32.length === 0) return;
+
+    let sampleRate = 24000;
+    if (mimeType) {
+      const rateMatch = mimeType.match(/rate=(\d+)/i);
+      if (rateMatch) {
+        const parsed = Number.parseInt(rateMatch[1], 10);
+        if (Number.isFinite(parsed) && parsed >= 8000 && parsed <= 96000) {
+          sampleRate = parsed;
+        }
+      }
+    }
 
     let sumSq = 0;
     for (let i = 0; i < float32.length; i += 8) {
@@ -252,14 +320,19 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     }
     this.coachAudioLevel = Math.min(1, Math.sqrt(sumSq / Math.max(1, float32.length / 8)) * 3.0);
 
-    const buffer = this.outputCtx.createBuffer(1, float32.length, 24000);
+    const buffer = ctx.createBuffer(1, float32.length, sampleRate);
     buffer.copyToChannel(float32, 0);
 
-    const source = this.outputCtx.createBufferSource();
+    const source = ctx.createBufferSource();
     source.buffer = buffer;
-    source.connect(this.outputCtx.destination);
 
-    const now = this.outputCtx.currentTime;
+    const gainNode = ctx.createGain();
+    gainNode.gain.value = 1.4;
+
+    source.connect(gainNode);
+    gainNode.connect(ctx.destination);
+
+    const now = ctx.currentTime;
     if (this.nextPlayTime < now) {
       this.nextPlayTime = now + 0.02;
     }
@@ -270,6 +343,12 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     this.events?.onStateChange('speaking');
 
     source.onended = () => {
+      try {
+        source.disconnect();
+        gainNode.disconnect();
+      } catch {
+        // Ignore disconnect error
+      }
       this.activeSources.delete(source);
       if (this.activeSources.size === 0 && this.active) {
         this.coachAudioLevel = 0;
@@ -381,7 +460,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     if (sc.modelTurn?.parts) {
       for (const part of sc.modelTurn.parts) {
         if (part.inlineData?.data) {
-          this.scheduleCoachPcmChunk(part.inlineData.data);
+          this.scheduleCoachPcmChunk(part.inlineData.data, part.inlineData.mimeType);
         }
       }
     }
@@ -411,7 +490,6 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
 
     this.micStream = await navigator.mediaDevices.getUserMedia({
       audio: {
-        sampleRate: 16000,
         channelCount: 1,
         echoCancellation: true,
         noiseSuppression: true,
@@ -419,26 +497,17 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
       },
     });
 
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-
-    this.inputCtx = new AudioCtx({ sampleRate: 16000 });
-    if (this.inputCtx.state === 'suspended') {
-      await this.inputCtx.resume();
+    const ctx = getSharedAudioContext();
+    if (ctx.state !== 'running') {
+      await ctx.resume().catch(() => {});
     }
 
-    this.outputCtx = new AudioCtx({ sampleRate: 24000 });
-    if (this.outputCtx.state === 'suspended') {
-      await this.outputCtx.resume();
-    }
-
-    const source = this.inputCtx.createMediaStreamSource(this.micStream);
-    const processor = this.inputCtx.createScriptProcessor(4096, 1, 1);
-    const silentGain = this.inputCtx.createGain();
+    const source = ctx.createMediaStreamSource(this.micStream);
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    const silentGain = ctx.createGain();
     silentGain.gain.value = 0;
 
-    const actualRate = this.inputCtx.sampleRate;
+    const actualRate = ctx.sampleRate;
     processor.onaudioprocess = (ev) => {
       if (!this.active || this.demoMode) return;
       const inputData = ev.inputBuffer.getChannelData(0);
@@ -447,9 +516,10 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
         return;
       }
       const { base64, rms } = float32To16kPcmBase64(inputData, actualRate);
-      this.events?.onAudioLevel(rms, this.coachAudioLevel);
+      const canSendMic = Date.now() >= this.micSendAllowedAt;
+      this.events?.onAudioLevel(canSendMic ? rms : 0, this.coachAudioLevel);
 
-      if (this.session) {
+      if (this.session && canSendMic) {
         try {
           this.session.sendRealtimeInput({
             audio: {
@@ -465,11 +535,13 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
 
     source.connect(processor);
     processor.connect(silentGain);
-    silentGain.connect(this.inputCtx.destination);
+    silentGain.connect(ctx.destination);
+    this.micSourceNode = source;
     this.processorNode = processor;
+    this.silentGainNode = silentGain;
   }
 
-  private connectWithFallback(
+  private async connectWithFallback(
     apiKey: string,
     candidateModels: string[],
     scenario: PracticeScenario,
@@ -479,105 +551,86 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     const voiceName = storageService.getConfig().voiceName || 'Aoede';
     const systemInstruction = buildLiveSystemInstruction(scenario, brain);
 
-    const tryModel = async (index: number): Promise<Session> => {
-      const model = candidateModels[index];
-      if (!model) {
-        throw new Error('All Gemini Live models failed to connect.');
+    let lastError: unknown = null;
+
+    for (const model of candidateModels) {
+      if (!this.active) {
+        throw new Error('Call cancelled');
       }
 
-      return new Promise<Session>((resolve, reject) => {
-        let settled = false;
-        let setupDone = false;
-        let currentSession: Session | null = null;
+      let isSettingUp = true;
+      const bufferedMessages: LiveServerMessage[] = [];
 
-        const failAndRetry = (reason: string) => {
-          if (settled) return;
-          settled = true;
+      try {
+        const connectedSession = await ai.live.connect({
+          model,
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName,
+                },
+              },
+            },
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            systemInstruction,
+            tools: LIVE_TOOLS,
+          },
+          callbacks: {
+            onopen: () => {
+              // @google/genai awaits setupComplete internally
+            },
+            onmessage: (msg) => {
+              if (isSettingUp) {
+                bufferedMessages.push(msg);
+              } else {
+                this.handleServerMessage(msg);
+              }
+            },
+            onerror: (err) => {
+              const errMsg = err?.message || `Live WebSocket error on ${model}`;
+              if (!isSettingUp && this.active) {
+                this.events?.onError(errMsg);
+                this.events?.onStateChange('error', errMsg);
+              }
+            },
+            onclose: (ev) => {
+              if (!isSettingUp && this.active) {
+                this.events?.onStateChange('idle', ev?.reason || 'Call ended by server');
+              }
+            },
+          },
+        });
+
+        if (!this.active) {
           try {
-            currentSession?.close();
+            connectedSession.close();
           } catch {
             // ignore
           }
-          if (index + 1 < candidateModels.length) {
-            resolve(tryModel(index + 1));
-          } else {
-            reject(new Error(reason));
-          }
-        };
+          throw new Error('Call cancelled');
+        }
 
-        ai.live
-          .connect({
-            model,
-            config: {
-              responseModalities: [Modality.AUDIO],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: {
-                    voiceName,
-                  },
-                },
-              },
-              inputAudioTranscription: {},
-              outputAudioTranscription: {},
-              systemInstruction,
-              tools: LIVE_TOOLS,
-            },
-            callbacks: {
-              onopen: () => {
-                // Wait for setupComplete or first server message before confirming model works
-              },
-              onmessage: (msg) => {
-                if (!setupDone) {
-                  setupDone = true;
-                  if (!settled && currentSession) {
-                    settled = true;
-                    resolve(currentSession);
-                  }
-                }
-                this.handleServerMessage(msg);
-              },
-              onerror: (err) => {
-                const errMsg = err?.message || `Live WebSocket error on ${model}`;
-                if (!setupDone) {
-                  failAndRetry(errMsg);
-                } else if (this.active) {
-                  this.events?.onError(errMsg);
-                  this.events?.onStateChange('error', errMsg);
-                }
-              },
-              onclose: (ev) => {
-                if (!setupDone) {
-                  failAndRetry(ev?.reason || `Connection closed for ${model}`);
-                } else if (this.active) {
-                  this.events?.onStateChange('idle', 'Call ended by server');
-                }
-              },
-            },
-          })
-          .then((sess) => {
-            currentSession = sess;
-            if (sess.setupComplete && !settled) {
-              setupDone = true;
-              settled = true;
-              resolve(sess);
-            } else {
-              // Give setupComplete 1.5s; if still open without error, proceed
-              setTimeout(() => {
-                if (!settled && this.active) {
-                  setupDone = true;
-                  settled = true;
-                  resolve(sess);
-                }
-              }, 1500);
-            }
-          })
-          .catch((err) => {
-            failAndRetry(err instanceof Error ? err.message : String(err));
-          });
-      });
-    };
+        this.session = connectedSession;
+        isSettingUp = false;
 
-    return tryModel(0);
+        for (const buffered of bufferedMessages) {
+          this.handleServerMessage(buffered);
+        }
+
+        storageService.saveConfig({ preferredLiveModel: model });
+        return connectedSession;
+      } catch (err) {
+        lastError = err;
+        // Try next candidate model
+      }
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new Error('All Gemini Live models failed to connect.');
   }
 
   private async startDemoLiveCall(
@@ -586,6 +639,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     events: LiveCallEvents
   ): Promise<void> {
     this.demoMode = true;
+    playConnectChime();
     events.onStateChange('connected', 'Demo Voice Mode (Web Speech + Coach)');
     events.onAutoMemoryEvent({
       type: 'stage_note',
@@ -668,6 +722,9 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     brain: BrainState;
     events: LiveCallEvents;
   }): Promise<void> {
+    // MUST unlock mobile WebAudio synchronously before any await
+    unlockMobileAudio('play-and-record');
+
     if (this.active) {
       await this.endCall();
     }
@@ -684,6 +741,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     this.events = params.events;
     this.scenario = params.scenario;
     this.brainSnapshot = params.brain;
+    this.micSendAllowedAt = Number.MAX_SAFE_INTEGER;
 
     params.events.onStateChange('connecting');
 
@@ -696,10 +754,19 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     }
 
     try {
-      await this.setupMicCapture();
+      const [, discoveredModels] = await Promise.all([
+        this.setupMicCapture(),
+        discoverLiveModels(apiKey),
+      ]);
 
       const candidates = Array.from(
-        new Set([config.preferredLiveModel, ...LIVE_FALLBACK_MODELS].filter(Boolean))
+        new Set(
+          [
+            ...discoveredModels,
+            config.preferredLiveModel,
+            ...LIVE_FALLBACK_MODELS,
+          ].filter(Boolean)
+        )
       );
 
       this.session = await this.connectWithFallback(
@@ -716,6 +783,8 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
       }
 
       params.events.onStateChange('connected');
+      playConnectChime();
+
       // Prompt coach to deliver immediate opening line
       try {
         this.session.sendClientContent({
@@ -734,6 +803,9 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
       } catch {
         // Ignore if session already processing
       }
+
+      // Gate microphone PCM streaming for 800ms after opening prompt so initial mic pop doesn't trigger VAD interrupt
+      this.micSendAllowedAt = Date.now() + 800;
       params.events.onStateChange('listening');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to connect Gemini Live voice call';
@@ -840,6 +912,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
   }
 
   private async cleanupResources(): Promise<void> {
+    this.micSendAllowedAt = 0;
     this.clearPlaybackQueue();
 
     if (this.demoLevelTimer) {
@@ -861,13 +934,32 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
       geminiTextService.stopSpeaking();
     }
 
+    if (this.micSourceNode) {
+      try {
+        this.micSourceNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.micSourceNode = null;
+    }
+
     if (this.processorNode) {
       try {
+        this.processorNode.onaudioprocess = null;
         this.processorNode.disconnect();
       } catch {
         // ignore
       }
       this.processorNode = null;
+    }
+
+    if (this.silentGainNode) {
+      try {
+        this.silentGainNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.silentGainNode = null;
     }
 
     if (this.micStream) {
@@ -879,24 +971,6 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
         }
       }
       this.micStream = null;
-    }
-
-    if (this.inputCtx) {
-      try {
-        await this.inputCtx.close();
-      } catch {
-        // ignore
-      }
-      this.inputCtx = null;
-    }
-
-    if (this.outputCtx) {
-      try {
-        await this.outputCtx.close();
-      } catch {
-        // ignore
-      }
-      this.outputCtx = null;
     }
 
     if (this.session) {

@@ -376,10 +376,13 @@ export class MaterialsSettingsView {
 
     // Gemini API Key & Models
     const geminiInput = this.container.querySelector<HTMLInputElement>('#input-gemini-key');
-    geminiInput?.addEventListener('change', () => {
+    const persistGeminiKey = () => {
+      if (!geminiInput) return;
       storageService.saveConfig({ geminiApiKey: geminiInput.value.trim() });
       this.onConfigUpdated();
-    });
+    };
+    geminiInput?.addEventListener('input', persistGeminiKey);
+    geminiInput?.addEventListener('change', persistGeminiKey);
 
     this.container.querySelector('#btn-toggle-gemini-key')?.addEventListener('click', () => {
       if (geminiInput) {
@@ -418,12 +421,19 @@ export class MaterialsSettingsView {
       });
     };
 
-    ghRepoInput?.addEventListener('change', () => {
+    const persistGhRepo = () => {
+      if (!ghRepoInput) return;
       storageService.saveConfig({ githubRepo: ghRepoInput.value.trim() });
-    });
-    ghTokenInput?.addEventListener('change', () => {
+    };
+    const persistGhToken = () => {
+      if (!ghTokenInput) return;
       storageService.saveConfig({ githubToken: ghTokenInput.value.trim() });
-    });
+    };
+
+    ghRepoInput?.addEventListener('input', persistGhRepo);
+    ghRepoInput?.addEventListener('change', persistGhRepo);
+    ghTokenInput?.addEventListener('input', persistGhToken);
+    ghTokenInput?.addEventListener('change', persistGhToken);
     gistIdInput?.addEventListener('change', () => {
       storageService.saveConfig({ gistId: gistIdInput.value.trim() });
     });

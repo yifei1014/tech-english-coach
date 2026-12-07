@@ -644,6 +644,29 @@
   font-weight: 600;
 }
 
+.live-overlay__header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.live-sound-test-btn {
+  min-height: 30px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  background: rgba(43, 182, 141, 0.14);
+  border: 1px solid rgba(43, 182, 141, 0.45);
+  color: var(--studio-emerald);
+  font-size: 0.7rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.live-sound-test-btn:active {
+  transform: scale(0.97);
+}
+
 .live-overlay__timer {
   font-family: var(--font-mono);
   font-size: var(--text-sm);
@@ -712,6 +735,17 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.live-demo-banner {
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fcd34d;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  font-weight: 600;
 }
 
 .live-subtitles__log {

@@ -7,6 +7,7 @@ import { MaterialsSettingsView } from './components/MaterialsSettingsView';
 import { MemoryView } from './components/MemoryView';
 import { PolishView } from './components/PolishView';
 import { PracticeView } from './components/PracticeView';
+import { unlockMobileAudio } from './services/audioUnlock';
 import { geminiTextService } from './services/geminiTextService';
 import { storageService } from './services/storageService';
 import type { BrainState, PracticeScenario, ProgressionStage, SyncStatus } from './types';
@@ -129,6 +130,7 @@ class CoachApp {
     this.modeBadgeEl = this.root.querySelector('#topbar-mode-badge');
 
     this.root.querySelector('#btn-topbar-live-call')?.addEventListener('click', () => {
+      unlockMobileAudio('play-and-record');
       this.startLiveCall('smart');
     });
 

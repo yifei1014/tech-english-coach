@@ -9,6 +9,11 @@ import type {
   PolishResult,
   PracticeScenario,
 } from '../types';
+import {
+  playPcm24kBase64,
+  stopActiveTtsPlayback,
+  unlockMobileAudio,
+} from './audioUnlock';
 import { storageService } from './storageService';
 
 const PREFERRED_TEXT_ORDER = [
@@ -869,22 +874,106 @@ Rewrite the draft into crisp, natural, high-impact tech English. Provide:
     return result;
   }
 
+  private speakGeneration = 0;
+
   async speakText(text: string): Promise<void> {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    if (typeof window === 'undefined') {
       return;
     }
 
-    this.stopSpeaking();
+    unlockMobileAudio('playback');
 
     const clean = text.trim();
     if (!clean) return;
 
-    return new Promise<void>((resolve) => {
+    const myGen = ++this.speakGeneration;
+    stopActiveTtsPlayback();
+
+    let cancelledSpeech = false;
+    if ('speechSynthesis' in window) {
       const synth = window.speechSynthesis;
+      if (synth.speaking || synth.pending) {
+        try {
+          synth.cancel();
+          cancelledSpeech = true;
+        } catch {
+          // Ignore speechSynthesis cancel errors
+        }
+      }
+    }
+
+    // Primary: Gemini Neural Audio TTS when API key is configured
+    if (this.isConfigured()) {
+      try {
+        const config = storageService.getConfig();
+        const ai = new GoogleGenAI({ apiKey: config.geminiApiKey.trim() });
+        const response = await ai.models.generateContent({
+          model: 'gemini-2.5-flash-preview-tts',
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: 'Read naturally in clear conversational English: ' + clean }],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName: config.voiceName || 'Aoede',
+                },
+              },
+            },
+          },
+        });
+
+        if (this.speakGeneration !== myGen) {
+          return;
+        }
+
+        const inlineData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+        if (inlineData?.data) {
+          let parsedRate = 24000;
+          if (inlineData.mimeType) {
+            const match = inlineData.mimeType.match(/rate=(\d+)/i);
+            if (match) {
+              const rate = Number.parseInt(match[1], 10);
+              if (Number.isFinite(rate) && rate >= 8000 && rate <= 96000) {
+                parsedRate = rate;
+              }
+            }
+          }
+          await playPcm24kBase64(inlineData.data, parsedRate);
+          return;
+        }
+      } catch {
+        // Fall through to window.speechSynthesis if TTS API fails
+      }
+    }
+
+    if (this.speakGeneration !== myGen || !('speechSynthesis' in window)) {
+      return;
+    }
+
+    const synth = window.speechSynthesis;
+    if (cancelledSpeech || synth.speaking || synth.pending) {
+      if (synth.speaking || synth.pending) {
+        try {
+          synth.cancel();
+        } catch {
+          // ignore
+        }
+      }
+      await new Promise((r) => setTimeout(r, 70));
+      if (this.speakGeneration !== myGen) return;
+    }
+
+    return new Promise<void>((resolve) => {
       const utterance = new SpeechSynthesisUtterance(clean);
       utterance.lang = 'en-US';
       utterance.rate = 0.98;
       utterance.pitch = 1.0;
+      utterance.volume = 1.0;
 
       const pickVoice = () => {
         const voices = synth.getVoices();
@@ -922,6 +1011,7 @@ Rewrite the draft into crisp, natural, high-impact tech English. Provide:
       setTimeout(finish, guardMs);
 
       try {
+        synth.resume();
         synth.speak(utterance);
       } catch {
         finish();
@@ -930,11 +1020,16 @@ Rewrite the draft into crisp, natural, high-impact tech English. Provide:
   }
 
   stopSpeaking(): void {
+    this.speakGeneration += 1;
+    stopActiveTtsPlayback();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // Ignore speechSynthesis cancel errors
+      const synth = window.speechSynthesis;
+      if (synth.speaking || synth.pending) {
+        try {
+          synth.cancel();
+        } catch {
+          // Ignore speechSynthesis cancel errors
+        }
       }
     }
   }
