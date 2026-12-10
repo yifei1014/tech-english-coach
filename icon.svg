@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Tech English Coach Icon">
+  <defs>
+    <clipPath id="squircle">
+      <rect x="16" y="16" width="480" height="480" rx="112" ry="112" />
+    </clipPath>
+  </defs>
+  <g clip-path="url(#squircle)">
+    <rect x="0" y="0" width="512" height="512" fill="#17785d" />
+    <!-- Subtle editorial grid ring -->
+    <circle cx="256" cy="256" r="176" fill="none" stroke="#faf8f5" stroke-opacity="0.14" stroke-width="2" />
+    <circle cx="256" cy="256" r="126" fill="none" stroke="#faf8f5" stroke-opacity="0.1" stroke-width="1.5" />
+    <!-- Precision acoustic studio bars in warm ivory & terracotta highlight -->
+    <rect x="148" y="216" width="24" height="80" rx="12" fill="#faf8f5" fill-opacity="0.88" />
+    <rect x="196" y="168" width="24" height="176" rx="12" fill="#faf8f5" />
+    <rect x="244" y="132" width="24" height="248" rx="12" fill="#faf8f5" />
+    <rect x="292" y="178" width="24" height="156" rx="12" fill="#faf8f5" />
+    <rect x="340" y="210" width="24" height="92" rx="12" fill="#e07a22" />
+  </g>
+</svg>
