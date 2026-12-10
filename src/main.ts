@@ -111,7 +111,17 @@ class CoachApp {
     this.registerServiceWorker();
 
     if (pairedFromHash) {
-      this.showToast('✅ 已自动导入手机配对配置并同步档案');
+      const isStandalone =
+        window.matchMedia?.('(display-mode: standalone)').matches ||
+        (window.navigator as { standalone?: boolean }).standalone === true;
+      if (isStandalone) {
+        this.showToast('✅ 已自动导入配对配置并同步档案');
+      } else {
+        this.showToast(
+          '✅ 已同步密钥与仓库！现在点浏览器「分享→添加到主屏幕」即可把配置一起带到桌面',
+          5000
+        );
+      }
     }
   }
 
@@ -298,14 +308,14 @@ class CoachApp {
     }
   }
 
-  private showToast(message: string): void {
+  private showToast(message: string, customDurationMs?: number): void {
     if (!this.toastEl) return;
     const formatted = formatToastMessage(message);
     this.toastEl.textContent = formatted;
     this.toastEl.classList.add('is-visible');
 
     const isError = /错误|失败|404|403|401|异常|error|not_found/i.test(`${message}\n${formatted}`);
-    const durationMs = isError ? 4500 : 2800;
+    const durationMs = customDurationMs ?? (isError ? 4500 : 2800);
 
     if (this.toastTimeoutId !== null) {
       window.clearTimeout(this.toastTimeoutId);

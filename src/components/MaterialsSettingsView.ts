@@ -259,6 +259,9 @@ export class MaterialsSettingsView {
               <button id="btn-generate-pairing" class="btn btn--secondary btn--full" type="button">
                 生成手机一键配对链接
               </button>
+              <button id="btn-bake-url-for-homescreen" class="btn btn--secondary btn--full" type="button">
+                📲 把当前配置写入网址（添加到桌面前点我）
+              </button>
               ${
                 this.pairingUrl
                   ? `
@@ -272,6 +275,19 @@ export class MaterialsSettingsView {
               `
                   : ''
               }
+              <div class="field-group" style="margin-top: 4px;">
+                <label class="field-label" for="input-import-pairing">📥 从配对链接导入（桌面图标如果丢配置点这里）</label>
+                <div class="input-with-action">
+                  <input
+                    id="input-import-pairing"
+                    class="field-input"
+                    type="text"
+                    placeholder="粘贴 #connect=... 配对链接"
+                    autocomplete="off"
+                  />
+                  <button id="btn-import-pairing" class="btn btn--primary btn--compact" type="button">粘贴导入</button>
+                </div>
+              </div>
               <ol class="guide-steps">
                 <li>把应用部署到 HTTPS 后，手机打开此配对链接即可自动导入 Key 与云同步配置。</li>
                 <li>在手机 Safari / Chrome 点击「添加到主屏幕」，即可作为独立原生 App 随时语音开练。</li>
@@ -476,12 +492,40 @@ export class MaterialsSettingsView {
       void this.refreshPairingQr(true);
     });
 
+    this.container.querySelector('#btn-bake-url-for-homescreen')?.addEventListener('click', () => {
+      saveCloudInputs();
+      window.history.replaceState(null, '', storageService.generatePairingUrl());
+      this.onToast('✅ 配置已写入当前网址！现在点浏览器「分享 → 添加到主屏幕」即可带配置安装');
+    });
+
     this.container.querySelector('#btn-copy-pairing')?.addEventListener('click', () => {
       if (!this.pairingUrl) return;
       void navigator.clipboard
         .writeText(this.pairingUrl)
         .then(() => this.onToast('配对链接已复制到剪贴板'))
         .catch(() => this.onToast('复制失败，请长按链接手动复制'));
+    });
+
+    const importInput = this.container.querySelector<HTMLInputElement>('#input-import-pairing');
+    this.container.querySelector('#btn-import-pairing')?.addEventListener('click', () => {
+      void (async () => {
+        let val = importInput?.value.trim() || '';
+        if (!val) {
+          try {
+            val = (await navigator.clipboard.readText()).trim();
+          } catch {
+            // Clipboard read may be blocked or unsupported
+          }
+        }
+        if (storageService.importPairingPayload(val)) {
+          this.onConfigUpdated();
+          await storageService.syncNow();
+          this.render(storageService.getBrain());
+          this.onToast('✅ 配置已导入并同步私有库');
+        } else {
+          this.onToast('未检测到有效的配对链接，请先复制完整配对链接');
+        }
+      })();
     });
   }
 

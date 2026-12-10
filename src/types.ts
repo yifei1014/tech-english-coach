@@ -191,6 +191,7 @@ export interface IStorageService {
   syncNow(): Promise<SyncStatus>;
   createOrLinkGist(githubToken: string, existingGistId?: string): Promise<{ gistId: string; url: string }>;
   generatePairingUrl(): string;
+  importPairingPayload(rawUrlOrToken: string): boolean;
   consumePairingHashIfPresent(): boolean;
 }
 

@@ -180,6 +180,14 @@ function decodeBase64Utf8(b64: string): string {
   return new TextDecoder().decode(bytes);
 }
 
+function isStandaloneApp(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    (window.matchMedia?.('(display-mode: standalone)').matches ||
+      (window.navigator as { standalone?: boolean }).standalone === true)
+  );
+}
+
 function cloneBrain(brain: BrainState): BrainState {
   return JSON.parse(JSON.stringify(brain)) as BrainState;
 }
@@ -1133,16 +1141,30 @@ class StorageServiceImpl implements IStorageService {
     return `${window.location.origin}${window.location.pathname}#connect=${encoded}`;
   }
 
-  consumePairingHashIfPresent(): boolean {
-    if (typeof window === 'undefined' || !window.location.hash) return false;
-    const match = window.location.hash.match(/connect=([A-Za-z0-9\-_=]+)/);
-    if (!match || !match[1]) return false;
+  private extractPairingToken(rawUrlOrToken: string): string {
+    const trimmed = (rawUrlOrToken || '').trim();
+    if (!trimmed) return '';
+    const match = trimmed.match(/connect=([A-Za-z0-9\-_=]+)/);
+    if (match && match[1]) {
+      return match[1];
+    }
+    if (/^[A-Za-z0-9\-_=]+$/.test(trimmed)) {
+      return trimmed;
+    }
+    return '';
+  }
+
+  importPairingPayload(rawUrlOrToken: string): boolean {
+    const token = this.extractPairingToken(rawUrlOrToken);
+    if (!token) return false;
 
     try {
-      const jsonStr = decodeBase64Url(match[1]);
+      const jsonStr = decodeBase64Url(token);
       const payload = JSON.parse(jsonStr) as Partial<
         Pick<AppConfig, 'geminiApiKey' | 'githubToken' | 'githubRepo' | 'gistId' | 'voiceName'>
       >;
+      if (!payload || typeof payload !== 'object') return false;
+
       const updates: Partial<AppConfig> = {};
       if (typeof payload.geminiApiKey === 'string' && payload.geminiApiKey.trim()) {
         updates.geminiApiKey = payload.geminiApiKey.trim();
@@ -1168,12 +1190,25 @@ class StorageServiceImpl implements IStorageService {
 
       if (Object.keys(updates).length > 0) {
         this.saveConfig(updates);
+        return true;
       }
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
-      return true;
+      return false;
     } catch {
       return false;
     }
+  }
+
+  consumePairingHashIfPresent(): boolean {
+    if (typeof window === 'undefined' || !window.location.hash) return false;
+    if (!/connect=([A-Za-z0-9\-_=]+)/.test(window.location.hash)) return false;
+
+    const imported = this.importPairingPayload(window.location.hash);
+    if (!imported) return false;
+
+    if (isStandaloneApp()) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+    return true;
   }
 }
 
