@@ -1,6 +1,7 @@
 import type {
   AppConfig,
   BrainState,
+  ChatMessage,
   IStorageService,
   MistakeItem,
   PhraseItem,
@@ -266,13 +267,71 @@ function mergeSessions(a: SessionRecord[], b: SessionRecord[]): SessionRecord[] 
   return Array.from(byId.values()).sort((x, y) => x.date.localeCompare(y.date));
 }
 
+function mergeChatHistory(
+  a: ChatMessage[],
+  b: ChatMessage[],
+  newerHasCleared: boolean
+): ChatMessage[] {
+  if (newerHasCleared) return [];
+  const byId = new Map<string, ChatMessage>();
+  for (const msg of [...a, ...b]) {
+    if (msg && msg.id) {
+      byId.set(msg.id, msg);
+    }
+  }
+  const sorted = Array.from(byId.values()).sort((x, y) => {
+    const tx = Date.parse(x.timestamp || '0') || 0;
+    const ty = Date.parse(y.timestamp || '0') || 0;
+    if (tx !== ty) return tx - ty;
+    return (x.timestamp || '').localeCompare(y.timestamp || '');
+  });
+  return sorted.length > 80 ? sorted.slice(-80) : sorted;
+}
+
 function mergeBrains(local: BrainState, remote: BrainState): BrainState {
   const localTs = Date.parse(local.updatedAt || '0') || 0;
   const remoteTs = Date.parse(remote.updatedAt || '0') || 0;
   const newer = remoteTs > localTs ? remote : local;
   const older = remoteTs > localTs ? local : remote;
+  const newerTs = Math.max(localTs, remoteTs);
+  const olderTs = Math.min(localTs, remoteTs);
 
   const mergedSessions = mergeSessions(local.sessions || [], remote.sessions || []);
+
+  const localDate = local.profile?.lastPracticeDate || null;
+  const remoteDate = remote.profile?.lastPracticeDate || null;
+  const localStreak = local.profile?.streakDays || 0;
+  const remoteStreak = remote.profile?.streakDays || 0;
+
+  let mergedLastDate: string | null = null;
+  let mergedStreak = 0;
+
+  if (localDate && remoteDate) {
+    if (localDate === remoteDate) {
+      mergedLastDate = localDate;
+      mergedStreak = Math.max(localStreak, remoteStreak);
+    } else if (localDate > remoteDate) {
+      mergedLastDate = localDate;
+      mergedStreak = localStreak;
+    } else {
+      mergedLastDate = remoteDate;
+      mergedStreak = remoteStreak;
+    }
+  } else if (localDate) {
+    mergedLastDate = localDate;
+    mergedStreak = localStreak;
+  } else if (remoteDate) {
+    mergedLastDate = remoteDate;
+    mergedStreak = remoteStreak;
+  } else {
+    mergedLastDate = null;
+    mergedStreak = Math.max(localStreak, remoteStreak);
+  }
+
+  const newerHasClearedChat =
+    newerTs > olderTs &&
+    (newer.chatHistory?.length || 0) === 0 &&
+    (older.chatHistory?.length || 0) > 0;
 
   return {
     version: Math.max(local.version || 1, remote.version || 1),
@@ -285,6 +344,8 @@ function mergeBrains(local: BrainState, remote: BrainState): BrainState {
         remote.profile?.completedSessions || 0,
         mergedSessions.length
       ),
+      lastPracticeDate: mergedLastDate,
+      streakDays: mergedStreak,
     },
     mistakes: mergeMistakes(local.mistakes || [], remote.mistakes || []),
     phrasebook: mergePhrasebook(local.phrasebook || [], remote.phrasebook || []),
@@ -295,10 +356,11 @@ function mergeBrains(local: BrainState, remote: BrainState): BrainState {
       customNotes: newer.materials?.customNotes || older.materials?.customNotes || '',
     },
     sessions: mergedSessions,
-    chatHistory:
-      (newer.chatHistory?.length || 0) >= (older.chatHistory?.length || 0)
-        ? newer.chatHistory || []
-        : older.chatHistory || [],
+    chatHistory: mergeChatHistory(
+      local.chatHistory || [],
+      remote.chatHistory || [],
+      newerHasClearedChat
+    ),
   };
 }
 
@@ -317,6 +379,8 @@ class StorageServiceImpl implements IStorageService {
   private initialized = false;
   private visibilityBound = false;
   private repoFileSha: string | null = null;
+  private syncInFlight: Promise<SyncStatus> | null = null;
+  private syncQueued = false;
 
   constructor() {
     this.config = this.loadConfigFromStorage();
@@ -592,11 +656,13 @@ class StorageServiceImpl implements IStorageService {
     // Fetch current SHA first if unknown so updates to existing files succeed cleanly
     if (this.repoFileSha === null) {
       const remote = await this.fetchGithubRepoBrain();
-      if (remote && !isRetry) {
-        brain = mergeBrains(brain, remote);
+      if (remote) {
+        brain = mergeBrains(this.brain, remote);
         this.brain = brain;
         this.saveBrainToStorage(this.brain);
         this.notifyBrainListeners();
+      } else {
+        brain = this.brain;
       }
     }
 
@@ -628,7 +694,7 @@ class StorageServiceImpl implements IStorageService {
 
       if ((res.status === 409 || res.status === 422) && !isRetry) {
         this.repoFileSha = null;
-        return this.pushGithubRepoBrain(brain, true);
+        return this.pushGithubRepoBrain(this.brain, true);
       }
       if (!res.ok) return false;
 
@@ -672,7 +738,11 @@ class StorageServiceImpl implements IStorageService {
     this.bindVisibilityFlush();
 
     const localStored = this.loadBrainFromStorage();
+    const initialNow = new Date().toISOString();
     let merged = localStored ? localStored : createInitialBrainState();
+    if (!localStored) {
+      merged.updatedAt = '1970-01-01T00:00:00.000Z';
+    }
 
     const hasRepoSync = this.hasRepoSyncConfigured();
     const hasGistRead = !hasRepoSync && Boolean(this.config.gistId.trim() && !this.config.gistId.includes('/'));
@@ -692,6 +762,9 @@ class StorageServiceImpl implements IStorageService {
     }
     if (cloudBrain) {
       merged = mergeBrains(merged, cloudBrain);
+    }
+    if (!localStored && !bridgeBrain && !cloudBrain) {
+      merged.updatedAt = initialNow;
     }
 
     this.brain = merged;
@@ -750,6 +823,48 @@ class StorageServiceImpl implements IStorageService {
   async updateBrain(mutator: (draft: BrainState) => void): Promise<BrainState> {
     const draft = cloneBrain(this.brain);
     mutator(draft);
+    if (draft.chatHistory.length > 80) {
+      draft.chatHistory = draft.chatHistory.slice(-80);
+    }
+    draft.updatedAt = new Date().toISOString();
+    this.brain = draft;
+    this.saveBrainToStorage(this.brain);
+    this.notifyBrainListeners();
+    this.scheduleDebouncedSync();
+    return this.getBrain();
+  }
+
+  deleteMistake(id: string): BrainState {
+    const draft = cloneBrain(this.brain);
+    const next = draft.mistakes.filter((m) => m.id !== id);
+    if (next.length !== draft.mistakes.length) {
+      draft.mistakes = next;
+      draft.updatedAt = new Date().toISOString();
+      this.brain = draft;
+      this.saveBrainToStorage(this.brain);
+      this.notifyBrainListeners();
+      this.scheduleDebouncedSync();
+    }
+    return this.getBrain();
+  }
+
+  deletePhrase(id: string): BrainState {
+    const draft = cloneBrain(this.brain);
+    const next = draft.phrasebook.filter((p) => p.id !== id);
+    if (next.length !== draft.phrasebook.length) {
+      draft.phrasebook = next;
+      draft.updatedAt = new Date().toISOString();
+      this.brain = draft;
+      this.saveBrainToStorage(this.brain);
+      this.notifyBrainListeners();
+      this.scheduleDebouncedSync();
+    }
+    return this.getBrain();
+  }
+
+  clearChatHistory(): BrainState {
+    const draft = cloneBrain(this.brain);
+    draft.chatHistory = [];
     draft.updatedAt = new Date().toISOString();
     this.brain = draft;
     this.saveBrainToStorage(this.brain);
@@ -948,6 +1063,29 @@ class StorageServiceImpl implements IStorageService {
       this.debounceTimer = null;
     }
 
+    if (this.syncInFlight) {
+      this.syncQueued = true;
+      return this.syncInFlight;
+    }
+
+    const run = (async (): Promise<SyncStatus> => {
+      let lastStatus: SyncStatus = this.getSyncStatus();
+      do {
+        this.syncQueued = false;
+        lastStatus = await this.performSync();
+      } while (this.syncQueued);
+      return lastStatus;
+    })();
+
+    this.syncInFlight = run;
+    try {
+      return await run;
+    } finally {
+      this.syncInFlight = null;
+    }
+  }
+
+  private async performSync(): Promise<SyncStatus> {
     const hasRepoSync = this.hasRepoSyncConfigured();
     const hasGistRead = !hasRepoSync && Boolean(this.config.gistId.trim() && !this.config.gistId.includes('/'));
     const hasGistWrite = hasGistRead && Boolean(this.config.githubToken.trim());

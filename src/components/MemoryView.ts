@@ -1,6 +1,7 @@
+import { unlockMobileAudio } from '../services/audioUnlock';
 import { geminiTextService } from '../services/geminiTextService';
 import { storageService } from '../services/storageService';
-import type { BrainState, MasteryStatus, MistakeItem, ProgressionStage } from '../types';
+import type { BrainState, MasteryStatus, MistakeItem, PracticeScenario, ProgressionStage, SessionRecord } from '../types';
 
 type MistakeFilter = 'all' | MasteryStatus;
 
@@ -16,6 +17,36 @@ const STATUS_BADGE: Record<MasteryStatus, { label: string; cls: string }> = {
   yellow: { label: '🟡 改善中', cls: 'badge--sync-busy' },
   green: { label: '🟢 已内化', cls: 'badge--sync-ok' },
 };
+
+const MODE_LABELS: Record<SessionRecord['mode'], string> = {
+  text: '💬 文字对练',
+  voice_note: '🎙️ 语音条',
+  live_call: '📞 实时通话',
+  polish: '✍️ 文案润色',
+};
+
+const SCENARIO_LABELS: Record<PracticeScenario, string> = {
+  smart: '智能开练',
+  interview: '面试实战',
+  daily: '日常职场',
+  drill: '3分钟微练',
+  polish: '文案润色',
+};
+
+function formatSessionDate(iso: string): string {
+  try {
+    const d = new Date(iso);
+    return d.toLocaleString('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+  } catch {
+    return iso.slice(0, 16).replace('T', ' ');
+  }
+}
 
 function escapeHtml(raw: string): string {
   return raw
@@ -49,6 +80,7 @@ export class MemoryView {
           <section id="memory-stage-section" class="card"></section>
           <section id="memory-flashcard-section" class="card"></section>
           <section id="memory-phrasebook-section" class="card"></section>
+          <section id="memory-sessions-section" class="card"></section>
         </div>
       </div>
     `;
@@ -65,6 +97,7 @@ export class MemoryView {
     if (!isSearchingPhrases) {
       this.renderPhrasebookSection(brain);
     }
+    this.renderSessionsSection(brain);
   }
 
   private renderStageSection(brain: BrainState): void {
@@ -182,23 +215,42 @@ export class MemoryView {
 
     if (card) {
       const cardEl = el.querySelector<HTMLElement>('#flashcard-interactive');
-      cardEl?.addEventListener('click', (e) => {
-        if ((e.target as HTMLElement).closest('button')) return;
+      const flipCard = () => {
         this.isFlipped = !this.isFlipped;
         this.renderFlashcardSection(storageService.getBrain());
+      };
+
+      cardEl?.addEventListener('click', (e) => {
+        if ((e.target as HTMLElement).closest('button')) return;
+        flipCard();
+      });
+
+      cardEl?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          if ((e.target as HTMLElement).closest('button')) return;
+          e.preventDefault();
+          flipCard();
+        }
+      });
+
+      el.querySelector<HTMLButtonElement>('#btn-flashcard-delete')?.addEventListener('click', () => {
+        void this.handleDeleteMistake(card.id);
       });
 
       el.querySelector<HTMLButtonElement>('#btn-flashcard-speak')?.addEventListener('click', () => {
+        unlockMobileAudio('playback');
         void geminiTextService.speakText(card.upgrade).catch((err) => {
           this.onToast(err instanceof Error ? err.message : '发音失败');
         });
       });
 
       el.querySelector<HTMLButtonElement>('#btn-flashcard-forgot')?.addEventListener('click', () => {
+        if (!this.isFlipped) return;
         void this.handleReview(card.id, false);
       });
 
       el.querySelector<HTMLButtonElement>('#btn-flashcard-remembered')?.addEventListener('click', () => {
+        if (!this.isFlipped) return;
         void this.handleReview(card.id, true);
       });
 
@@ -229,8 +281,17 @@ export class MemoryView {
           aria-label="点击翻看地道表达"
         >
           <div class="flashcard__meta">
-            <span class="badge ${statusInfo.cls}">${statusInfo.label}</span>
-            <span class="badge badge--mono">${escapeHtml(card.scenario)} · ${escapeHtml(card.pattern)} · 出现 ${card.seenCount} 次</span>
+            <div class="flashcard__meta-left">
+              <span class="badge ${statusInfo.cls}">${statusInfo.label}</span>
+              <span class="badge badge--mono">${escapeHtml(card.scenario)} · ${escapeHtml(card.pattern)} · 出现 ${card.seenCount} 次</span>
+            </div>
+            <button
+              id="btn-flashcard-delete"
+              class="mini-action-btn mini-action-btn--danger"
+              type="button"
+              aria-label="删除该错题"
+              title="删除该错题"
+            >🗑️</button>
           </div>
 
           ${
@@ -257,9 +318,15 @@ export class MemoryView {
         </div>
       </div>
 
+      ${
+        !this.isFlipped
+          ? `<div class="flashcard-grade-hint">👆 先点击卡片查看升级表达，再自评掌握程度</div>`
+          : ''
+      }
+
       <div class="flashcard-actions" style="margin-top: 10px;">
-        <button id="btn-flashcard-forgot" class="btn btn--secondary" type="button">😅 还有点生疏</button>
-        <button id="btn-flashcard-remembered" class="btn btn--primary" type="button">✅ 已脱口而出</button>
+        <button id="btn-flashcard-forgot" class="btn btn--secondary" type="button" ${!this.isFlipped ? 'disabled' : ''}>😅 还有点生疏</button>
+        <button id="btn-flashcard-remembered" class="btn btn--primary" type="button" ${!this.isFlipped ? 'disabled' : ''}>✅ 已脱口而出</button>
       </div>
 
       ${
@@ -273,6 +340,19 @@ export class MemoryView {
           : ''
       }
     `;
+  }
+
+  private async handleDeleteMistake(id: string): Promise<void> {
+    await storageService.deleteMistake(id);
+    this.isFlipped = false;
+    this.onToast('已删除该错题');
+    const brain = storageService.getBrain();
+    const newList =
+      this.filter === 'all'
+        ? brain.mistakes
+        : brain.mistakes.filter((m) => m.status === this.filter);
+    this.cardIndex = newList.length > 0 ? Math.min(this.cardIndex, newList.length - 1) : 0;
+    this.renderFlashcardSection(brain);
   }
 
   private async handleReview(id: string, remembered: boolean): Promise<void> {
@@ -289,14 +369,21 @@ export class MemoryView {
       this.onToast(msg);
     }
     const brain = storageService.getBrain();
-    const listLen =
+    const newList =
       this.filter === 'all'
-        ? brain.mistakes.length
-        : brain.mistakes.filter((m) => m.status === this.filter).length;
-    if (listLen > 0) {
-      this.cardIndex = (this.cardIndex + 1) % listLen;
-    } else {
+        ? brain.mistakes
+        : brain.mistakes.filter((m) => m.status === this.filter);
+
+    const stillInFiltered =
+      this.filter === 'all' || (updated !== null && updated.status === this.filter);
+
+    if (newList.length === 0) {
       this.cardIndex = 0;
+    } else if (!stillInFiltered) {
+      // Card left the current filtered list; clamp index to keep next shifted card
+      this.cardIndex = Math.min(this.cardIndex, newList.length - 1);
+    } else {
+      this.cardIndex = (this.cardIndex + 1) % newList.length;
     }
     this.renderFlashcardSection(brain);
   }
@@ -361,12 +448,23 @@ export class MemoryView {
       <div class="phrase-row">
         <div class="phrase-row__head">
           <span class="phrase-row__phrase">${escapeHtml(p.phrase)}</span>
-          <button
-            id="btn-phrase-speak-${idx}"
-            class="msg-speak-btn"
-            data-speak-phrase="${escapeHtml(p.example || p.phrase)}"
-            type="button"
-          >🔊</button>
+          <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+            <button
+              id="btn-phrase-speak-${idx}"
+              class="msg-speak-btn"
+              data-speak-phrase="${escapeHtml(p.example || p.phrase)}"
+              type="button"
+              aria-label="朗读短语例句"
+            >🔊</button>
+            <button
+              id="btn-phrase-delete-${idx}"
+              class="mini-action-btn mini-action-btn--danger"
+              data-delete-phrase="${escapeHtml(p.id)}"
+              type="button"
+              aria-label="删除短语"
+              title="删除短语"
+            >🗑️</button>
+          </div>
         </div>
         <div class="phrase-row__meaning">${escapeHtml(p.meaning)}</div>
         <div class="phrase-row__example">${escapeHtml(p.example)}</div>
@@ -379,10 +477,65 @@ export class MemoryView {
       btn.addEventListener('click', () => {
         const text = btn.dataset.speakPhrase || '';
         if (!text) return;
+        unlockMobileAudio('playback');
         void geminiTextService.speakText(text).catch((err) => {
           this.onToast(err instanceof Error ? err.message : '播放失败');
         });
       });
     });
+
+    listEl.querySelectorAll<HTMLButtonElement>('[data-delete-phrase]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.deletePhrase;
+        if (!id) return;
+        void Promise.resolve(storageService.deletePhrase(id)).then(() => {
+          this.onToast('已从句库移除');
+          this.renderPhrasebookItems(storageService.getBrain());
+        });
+      });
+    });
+  }
+
+  private renderSessionsSection(brain: BrainState): void {
+    const el = this.container.querySelector<HTMLElement>('#memory-sessions-section');
+    if (!el) return;
+
+    const recentSessions = [...(brain.sessions || [])]
+      .sort((a, b) => b.date.localeCompare(a.date))
+      .slice(0, 5);
+
+    el.innerHTML = `
+      <div class="card__header">
+        <div>
+          <div class="card__title">近期训练轨迹 (${brain.sessions.length})</div>
+          <div class="card__subtitle">最近 5 次真实对练与通话复盘记录</div>
+        </div>
+      </div>
+
+      ${
+        recentSessions.length === 0
+          ? `<div style="text-align: center; padding: 14px 10px; font-size: 0.8125rem; color: var(--ink-muted);">
+              完成首次对练或实时通话后，这里会记录你的成长轨迹。
+            </div>`
+          : `<div style="display: flex; flex-direction: column; gap: 8px;">
+              ${recentSessions
+                .map(
+                  (s) => `
+                <div class="session-row">
+                  <div class="session-row__head">
+                    <div class="session-row__tags">
+                      <span class="badge badge--stage">${MODE_LABELS[s.mode] || s.mode}</span>
+                      <span class="badge">${SCENARIO_LABELS[s.scenario] || s.scenario}</span>
+                    </div>
+                    <span class="session-row__date">${escapeHtml(formatSessionDate(s.date))}</span>
+                  </div>
+                  <div class="session-row__summary">${escapeHtml(s.summary || '完成一次训练')}</div>
+                </div>
+              `
+                )
+                .join('')}
+            </div>`
+      }
+    `;
   }
 }

@@ -36,6 +36,28 @@ const SCENARIOS: Array<{ id: PracticeScenario; label: string }> = [
   { id: 'drill', label: '⏱️ 3分钟微练' },
 ];
 
+const STARTER_CHIPS: Array<{ label: string; prompt: string; scenario?: PracticeScenario }> = [
+  {
+    label: '做个 30 秒英文自我介绍',
+    prompt: '我想练习一个 30 秒的英文技术自我介绍，请先引导我开始。',
+    scenario: 'interview',
+  },
+  {
+    label: '汇报今天 Stand-up 进展',
+    prompt: '我想模拟今天团队 Daily Stand-up 的英文进展汇报，请听我汇报或先给我一个场景开场。',
+    scenario: 'daily',
+  },
+  {
+    label: '帮我练一道系统设计追问',
+    prompt: '请给我出一道高频英文系统设计追问，我来尝试用英语作答。',
+    scenario: 'interview',
+  },
+];
+
+function normalizeText(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -90,6 +112,9 @@ export class PracticeView {
   private selectedScenario: PracticeScenario = 'smart';
   private isSending = false;
   private draftText = '';
+  private sessionLoggedThisRun = false;
+  private lastRenderedMessageCount = -1;
+  private wasSending = false;
 
   // Recording / Dictation state
   private isRecording = false;
@@ -101,9 +126,6 @@ export class PracticeView {
   private audioChunks: BlobPart[] = [];
   private cancelRecordingFlag = false;
   private speechRecognition: SpeechRecognitionLike | null = null;
-
-  private savedPhraseKeys = new Set<string>();
-  private savedMistakeKeys = new Set<string>();
 
   private streamEl: HTMLElement | null = null;
   private inputEl: HTMLTextAreaElement | null = null;
@@ -126,21 +148,32 @@ export class PracticeView {
   }
 
   render(brain: BrainState): void {
+    this.lastRenderedMessageCount = -1;
+    this.wasSending = false;
+
     this.container.innerHTML = `
       <div class="view-root">
-        <div id="practice-scenario-strip" class="pill-strip" role="tablist" aria-label="对练场景选择">
-          ${SCENARIOS.map(
-            (s) => `
-            <button
-              id="btn-scenario-${s.id}"
-              class="pill-btn ${this.selectedScenario === s.id ? 'is-active' : ''}"
-              data-scenario="${s.id}"
-              type="button"
-              role="tab"
-              aria-selected="${this.selectedScenario === s.id ? 'true' : 'false'}"
-            >${s.label}</button>
-          `
-          ).join('')}
+        <div class="scenario-bar">
+          <div id="practice-scenario-strip" class="pill-strip" role="tablist" aria-label="对练场景选择">
+            ${SCENARIOS.map(
+              (s) => `
+              <button
+                id="btn-scenario-${s.id}"
+                class="pill-btn ${this.selectedScenario === s.id ? 'is-active' : ''}"
+                data-scenario="${s.id}"
+                type="button"
+                role="tab"
+                aria-selected="${this.selectedScenario === s.id ? 'true' : 'false'}"
+              >${s.label}</button>
+            `
+            ).join('')}
+          </div>
+          <button
+            id="btn-practice-new-chat"
+            class="new-chat-btn"
+            type="button"
+            title="清空当前对话并开启新话题"
+          >↺ 新对话</button>
         </div>
 
         <div id="practice-warmup-container"></div>
@@ -217,6 +250,10 @@ export class PracticeView {
       void this.handleScenarioSelect(scenario);
     });
 
+    this.container
+      .querySelector('#btn-practice-new-chat')
+      ?.addEventListener('click', () => void this.handleNewChat());
+
     if (this.inputEl) {
       this.inputEl.addEventListener('input', () => {
         if (!this.inputEl) return;
@@ -255,10 +292,24 @@ export class PracticeView {
         this.onStartCall(this.selectedScenario);
       });
 
-    // Delegated actions inside chat stream (speak, save phrase, log mistake)
+    // Delegated actions inside chat stream (speak, starter chips, save phrase, log mistake)
     this.streamEl?.addEventListener('click', (e) => {
-      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]');
+      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-action], button[data-starter-idx]');
       if (!btn) return;
+
+      if (btn.dataset.starterIdx !== undefined) {
+        const idx = Number(btn.dataset.starterIdx);
+        const chip = STARTER_CHIPS[idx];
+        if (chip) {
+          if (chip.scenario) {
+            this.selectedScenario = chip.scenario;
+            this.syncScenarioPills(chip.scenario);
+          }
+          void this.sendTextPrompt(chip.prompt);
+        }
+        return;
+      }
+
       const action = btn.dataset.action;
 
       if (action === 'speak') {
@@ -274,9 +325,11 @@ export class PracticeView {
         const meaning = btn.dataset.meaning || '';
         const example = btn.dataset.example || '';
         if (!phrase) return;
-        const key = phrase.toLowerCase();
-        if (this.savedPhraseKeys.has(key)) return;
-        this.savedPhraseKeys.add(key);
+        const normPhrase = normalizeText(phrase);
+        const alreadySaved = storageService
+          .getBrain()
+          .phrasebook.some((p) => normalizeText(p.phrase) === normPhrase);
+        if (alreadySaved) return;
         btn.classList.add('is-saved');
         btn.textContent = '✓ 已存句库';
         void storageService
@@ -292,9 +345,16 @@ export class PracticeView {
         const original = btn.dataset.original || '';
         const upgrade = btn.dataset.upgrade || '';
         const explanation = btn.dataset.explanation || '';
-        const key = `${original}::${upgrade}`.toLowerCase();
-        if (this.savedMistakeKeys.has(key)) return;
-        this.savedMistakeKeys.add(key);
+        const normUpgrade = normalizeText(upgrade);
+        const normOriginal = normalizeText(original);
+        const alreadySaved = storageService
+          .getBrain()
+          .mistakes.some(
+            (m) =>
+              (normUpgrade && normalizeText(m.upgrade) === normUpgrade) ||
+              (normOriginal && normalizeText(m.original) === normOriginal)
+          );
+        if (alreadySaved) return;
         btn.classList.add('is-saved');
         btn.textContent = '✓ 已记入错题';
         void storageService
@@ -308,6 +368,23 @@ export class PracticeView {
           .then(() => this.onToast('已记入错题档案'));
       }
     });
+  }
+
+  private syncScenarioPills(scenario: PracticeScenario): void {
+    this.container.querySelectorAll<HTMLButtonElement>('[data-scenario]').forEach((btn) => {
+      const active = btn.dataset.scenario === scenario;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+  }
+
+  private async handleNewChat(): Promise<void> {
+    if (this.isSending) return;
+    await storageService.clearChatHistory();
+    this.sessionLoggedThisRun = false;
+    this.lastRenderedMessageCount = -1;
+    this.renderMessages(storageService.getBrain());
+    this.onToast('已开启新对话');
   }
 
   private renderWarmup(brain: BrainState): void {
@@ -336,17 +413,43 @@ export class PracticeView {
   private renderMessages(brain: BrainState): void {
     if (!this.streamEl) return;
     const messages = brain.chatHistory;
+    const prevScrollTop = this.streamEl.scrollTop;
+    const shouldScrollToBottom =
+      this.lastRenderedMessageCount === -1 ||
+      messages.length > this.lastRenderedMessageCount ||
+      (this.isSending && !this.wasSending);
+
+    this.lastRenderedMessageCount = messages.length;
+    this.wasSending = this.isSending;
 
     if (messages.length === 0 && !this.isSending) {
       this.streamEl.innerHTML = `
         <div class="chat-empty">
-          选择上方场景开始对练，或点击右下角 📞 直接发起实时双工语音通话。
+          <div>选择上方场景开始对练，点击右下角 📞 实时通话，或直接点下方话题秒开：</div>
+          <div class="chat-empty-chips">
+            ${STARTER_CHIPS.map(
+              (chip, idx) => `
+              <button
+                id="btn-starter-chip-${idx}"
+                class="starter-chip"
+                data-starter-idx="${idx}"
+                type="button"
+              >${escapeHtml(chip.label)}</button>
+            `
+            ).join('')}
+          </div>
         </div>
       `;
       return;
     }
 
-    const htmlParts = messages.map((msg) => this.renderMessageHtml(msg));
+    const savedPhraseSet = new Set(brain.phrasebook.map((p) => normalizeText(p.phrase)));
+    const savedMistakeUpgradeSet = new Set(brain.mistakes.map((m) => normalizeText(m.upgrade)));
+    const savedMistakeOriginalSet = new Set(brain.mistakes.map((m) => normalizeText(m.original)));
+
+    const htmlParts = messages.map((msg) =>
+      this.renderMessageHtml(msg, savedPhraseSet, savedMistakeUpgradeSet, savedMistakeOriginalSet)
+    );
     if (this.isSending) {
       htmlParts.push(`
         <div class="msg-row msg-row--coach">
@@ -359,10 +462,19 @@ export class PracticeView {
     }
 
     this.streamEl.innerHTML = htmlParts.join('');
-    this.scrollToBottom();
+    if (shouldScrollToBottom) {
+      this.scrollToBottom();
+    } else {
+      this.streamEl.scrollTop = prevScrollTop;
+    }
   }
 
-  private renderMessageHtml(msg: ChatMessage): string {
+  private renderMessageHtml(
+    msg: ChatMessage,
+    savedPhraseSet: Set<string>,
+    savedMistakeUpgradeSet: Set<string>,
+    savedMistakeOriginalSet: Set<string>
+  ): string {
     if (msg.role === 'system') {
       return `
         <div class="msg-row msg-row--system">
@@ -393,17 +505,29 @@ export class PracticeView {
         ? `<div class="upgrade-list">
             ${msg.feedback.upgrades
               .map((u) => {
-                const phraseKey = u.upgraded.toLowerCase();
-                const mistakeKey = `${u.original}::${u.upgraded}`.toLowerCase();
-                const isPhraseSaved = this.savedPhraseKeys.has(phraseKey);
-                const isMistakeSaved = this.savedMistakeKeys.has(mistakeKey);
+                const normUpgraded = normalizeText(u.upgraded);
+                const normOriginal = normalizeText(u.original);
+                const isPhraseSaved = Boolean(normUpgraded && savedPhraseSet.has(normUpgraded));
+                const isMistakeSaved = Boolean(
+                  (normUpgraded && savedMistakeUpgradeSet.has(normUpgraded)) ||
+                    (normOriginal && savedMistakeOriginalSet.has(normOriginal))
+                );
                 return `
                   <div class="upgrade-item">
                     <div class="upgrade-item__top">
                       <span class="upgrade-item__tag">✨ 地道升级 · ${escapeHtml(u.patternTag || 'clarity')}</span>
                     </div>
                     <div class="upgrade-item__original">你的原话：${escapeHtml(u.original)}</div>
-                    <div class="upgrade-item__better">→ ${escapeHtml(u.upgraded)}</div>
+                    <div class="upgrade-item__better-row">
+                      <div class="upgrade-item__better">→ ${escapeHtml(u.upgraded)}</div>
+                      <button
+                        class="mini-action-btn upgrade-item__speak"
+                        data-action="speak"
+                        data-text="${escapeHtml(u.upgraded)}"
+                        type="button"
+                        aria-label="朗读升级表达"
+                      >🔊</button>
+                    </div>
                     <div class="upgrade-item__why">${escapeHtml(u.why)}</div>
                     <div class="upgrade-item__actions">
                       <button
@@ -434,7 +558,7 @@ export class PracticeView {
     const takeawayHtml = msg.feedback?.takeawayPhrase
       ? (() => {
           const tp = msg.feedback.takeawayPhrase;
-          const isSaved = this.savedPhraseKeys.has(tp.phrase.toLowerCase());
+          const isSaved = savedPhraseSet.has(normalizeText(tp.phrase));
           return `
             <div class="takeaway-pill">
               <div class="takeaway-pill__text">
@@ -489,13 +613,7 @@ export class PracticeView {
   private async handleScenarioSelect(scenario: PracticeScenario): Promise<void> {
     if (this.isSending) return;
     this.selectedScenario = scenario;
-
-    // Update active pill classes immediately
-    this.container.querySelectorAll<HTMLButtonElement>('[data-scenario]').forEach((btn) => {
-      const active = btn.dataset.scenario === scenario;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
+    this.syncScenarioPills(scenario);
 
     this.isSending = true;
     this.renderMessages(storageService.getBrain());
@@ -527,12 +645,20 @@ export class PracticeView {
     this.inputEl.value = '';
     this.autoResizeInput();
 
+    await this.sendTextPrompt(text);
+  }
+
+  private async sendTextPrompt(text: string): Promise<void> {
+    if (this.isSending) return;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
     const brainSnapshot = storageService.getBrain();
     const userMsg: ChatMessage = {
       id: `user-${Date.now()}`,
       role: 'user',
       modality: 'text',
-      content: text,
+      content: trimmed,
       timestamp: new Date().toISOString(),
       scenario: this.selectedScenario,
     };
@@ -545,9 +671,10 @@ export class PracticeView {
     this.renderMessages(storageService.getBrain());
 
     try {
+      const isRealMode = geminiTextService.isConfigured();
       const response = await geminiTextService.sendCoachTurn({
         scenario: this.selectedScenario,
-        userText: text,
+        userText: trimmed,
         brain: brainSnapshot,
       });
 
@@ -556,6 +683,17 @@ export class PracticeView {
           draft.chatHistory.push(response.coachMessage);
         }
       });
+
+      if (isRealMode && !this.sessionLoggedThisRun) {
+        this.sessionLoggedThisRun = true;
+        await storageService.logSession({
+          mode: 'text',
+          scenario: this.selectedScenario,
+          summary: trimmed.slice(0, 80),
+          mistakesLogged: response.coachMessage.feedback?.upgrades?.length || 0,
+          phrasesSaved: response.coachMessage.feedback?.takeawayPhrase?.phrase ? 1 : 0,
+        });
+      }
     } catch (err) {
       const friendlyMsg = formatFriendlyError(err, '发送失败，请重试');
       this.onToast(friendlyMsg);
@@ -696,6 +834,7 @@ export class PracticeView {
     this.renderMessages(storageService.getBrain());
 
     try {
+      const isRealMode = geminiTextService.isConfigured();
       const response = await geminiTextService.sendCoachTurn({
         scenario: this.selectedScenario,
         audioBlob,
@@ -712,6 +851,17 @@ export class PracticeView {
           draft.chatHistory.push(response.coachMessage);
         }
       });
+
+      if (isRealMode && !this.sessionLoggedThisRun) {
+        this.sessionLoggedThisRun = true;
+        await storageService.logSession({
+          mode: 'voice_note',
+          scenario: this.selectedScenario,
+          summary: (response.userTranscript || `语音条练习 (${durationSec}s)`).slice(0, 80),
+          mistakesLogged: response.coachMessage.feedback?.upgrades?.length || 0,
+          phrasesSaved: response.coachMessage.feedback?.takeawayPhrase?.phrase ? 1 : 0,
+        });
+      }
 
       this.isSending = false;
       this.renderMessages(storageService.getBrain());

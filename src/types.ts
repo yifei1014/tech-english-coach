@@ -164,6 +164,15 @@ export interface LiveCallEvents {
   onError: (message: string) => void;
 }
 
+export interface LiveCallSummary {
+  durationSec: number;
+  turnsCount: number;
+  mistakesLogged: number;
+  phrasesSaved: number;
+  transcriptSummary: string;
+  feedback?: CoachFeedback;
+}
+
 export interface IStorageService {
   init(): Promise<BrainState>;
   getBrain(): BrainState;
@@ -176,12 +185,15 @@ export interface IStorageService {
     scenario: PracticeScenario;
   }): Promise<MistakeItem>;
   reviewMistake(id: string, remembered: boolean): Promise<MistakeItem | null>;
+  deleteMistake(id: string): BrainState;
   savePhrase(input: {
     phrase: string;
     meaning: string;
     example: string;
     scenario: PracticeScenario;
   }): Promise<PhraseItem>;
+  deletePhrase(id: string): BrainState;
+  clearChatHistory(): BrainState;
   logSession(input: Omit<SessionRecord, 'id' | 'date'>): Promise<SessionRecord>;
   getConfig(): AppConfig;
   saveConfig(partial: Partial<AppConfig>): AppConfig;
@@ -209,6 +221,11 @@ export interface IGeminiTextService {
     coachMessage: ChatMessage;
   }>;
   generateScenarioStarter(scenario: PracticeScenario, brain: BrainState): Promise<ChatMessage>;
+  reviewLiveTranscript(
+    transcriptLines: string[],
+    scenario: PracticeScenario,
+    brain: BrainState
+  ): Promise<{ summary: string; feedback: CoachFeedback } | null>;
   polishWriting(params: {
     category: PolishCategory;
     draft: string;
@@ -228,11 +245,5 @@ export interface IGeminiLiveService {
   sendTextInCall(text: string): void;
   setMuted(muted: boolean): void;
   isMuted(): boolean;
-  endCall(): Promise<{
-    durationSec: number;
-    turnsCount: number;
-    mistakesLogged: number;
-    phrasesSaved: number;
-    transcriptSummary: string;
-  }>;
+  endCall(): Promise<LiveCallSummary>;
 }

@@ -136,6 +136,13 @@ function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+function stripMarkdownForSpeech(text: string): string {
+  return text
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/[*`#]/g, '')
+    .trim();
+}
+
 async function blobToBase64(blob: Blob): Promise<string> {
   const buffer = await blob.arrayBuffer();
   const bytes = new Uint8Array(buffer);
@@ -203,10 +210,10 @@ async function discoverTextModels(apiKey: string): Promise<string[]> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 2500);
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
-      { signal: controller.signal }
-    );
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+      headers: { 'x-goog-api-key': apiKey },
+      signal: controller.signal,
+    });
     if (!res.ok) return [];
     const data = (await res.json()) as {
       models?: Array<{
@@ -553,9 +560,9 @@ class GeminiTextServiceImpl implements IGeminiTextService {
     }
 
     try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(trimmedKey)}`
-      );
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+        headers: { 'x-goog-api-key': trimmedKey },
+      });
       if (!res.ok) {
         const errBody = await res.text().catch(() => '');
         return {
@@ -647,6 +654,7 @@ class GeminiTextServiceImpl implements IGeminiTextService {
     options?: {
       maxOutputTokens?: number;
       preferFastModel?: boolean;
+      timeoutMs?: number;
     }
   ): Promise<T> {
     const apiKey = storageService.getConfig().geminiApiKey.trim();
@@ -664,10 +672,10 @@ class GeminiTextServiceImpl implements IGeminiTextService {
     ).slice(0, 3);
 
     const isAudio = hasInlineAudio(contents);
-    const timeoutMs = isAudio ? 20000 : 15000;
+    const timeoutMs = options?.timeoutMs ?? (isAudio ? 20000 : 15000);
     const timeoutMsg = isAudio
       ? '请求超时（20秒），请检查手机网络或代理能否访问 Google API'
-      : '请求超时（15秒），请检查手机网络或代理能否访问 Google API';
+      : `请求超时（${Math.round(timeoutMs / 1000)}秒），请检查手机网络或代理能否访问 Google API`;
 
     const tried = new Set<string>();
     let lastError: unknown = null;
@@ -788,24 +796,6 @@ class GeminiTextServiceImpl implements IGeminiTextService {
         brain: params.brain,
       });
 
-      for (const u of demo.parsed.upgrades || []) {
-        await storageService.recordMistake({
-          pattern: u.patternTag,
-          original: u.original,
-          upgrade: u.upgraded,
-          explanation: u.why,
-          scenario: params.scenario,
-        });
-      }
-      if (demo.parsed.takeawayPhrase?.phrase) {
-        await storageService.savePhrase({
-          phrase: demo.parsed.takeawayPhrase.phrase,
-          meaning: demo.parsed.takeawayPhrase.meaning,
-          example: demo.parsed.takeawayPhrase.example,
-          scenario: params.scenario,
-        });
-      }
-
       const feedback: CoachFeedback = {
         praise: demo.parsed.praise,
         upgrades: demo.parsed.upgrades || [],
@@ -912,6 +902,11 @@ class GeminiTextServiceImpl implements IGeminiTextService {
     const upgrades = (parsed.upgrades || []).slice(0, 2);
     for (const u of upgrades) {
       if (u.original && u.upgraded) {
+        const origTrimmed = u.original.trim();
+        const wordCount = origTrimmed ? origTrimmed.split(/\s+/).length : 0;
+        if (wordCount < 2 && origTrimmed.length < 10) {
+          continue;
+        }
         await storageService.recordMistake({
           pattern: u.patternTag || 'Idiomatic Tech Upgrade',
           original: u.original,
@@ -1049,6 +1044,131 @@ class GeminiTextServiceImpl implements IGeminiTextService {
     }
   }
 
+  async reviewLiveTranscript(
+    transcriptLines: string[],
+    scenario: PracticeScenario,
+    brain: BrainState
+  ): Promise<{ summary: string; feedback: CoachFeedback } | null> {
+    if (!this.isConfigured() || transcriptLines.length < 2) {
+      return null;
+    }
+
+    try {
+      const cappedLines = transcriptLines.slice(-30);
+      let transcriptText = cappedLines.join('\n');
+      if (transcriptText.length > 4000) {
+        transcriptText = transcriptText.slice(-4000);
+      }
+
+      const reviewSchema = {
+        type: Type.OBJECT,
+        properties: {
+          summary: {
+            type: Type.STRING,
+            description: 'Concise 1-2 sentence bilingual summary of the live call practice.',
+          },
+          feedback: {
+            type: Type.OBJECT,
+            properties: {
+              praise: {
+                type: Type.STRING,
+                description: 'Brief encouraging observation in Chinese or bilingual.',
+              },
+              upgrades: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    original: { type: Type.STRING },
+                    upgraded: { type: Type.STRING },
+                    why: { type: Type.STRING },
+                    patternTag: { type: Type.STRING },
+                  },
+                  required: ['original', 'upgraded', 'why', 'patternTag'],
+                },
+              },
+              takeawayPhrase: {
+                type: Type.OBJECT,
+                properties: {
+                  phrase: { type: Type.STRING },
+                  meaning: { type: Type.STRING },
+                  example: { type: Type.STRING },
+                },
+                required: ['phrase', 'meaning', 'example'],
+              },
+              followUpHint: {
+                type: Type.STRING,
+                description: 'Short suggested next step in Chinese.',
+              },
+            },
+            required: ['upgrades'],
+          },
+        },
+        required: ['summary', 'feedback'],
+      };
+
+      const systemInstruction = `You are a Silicon Valley Tech English Coach reviewing a finished live voice call transcript.
+Learner Domain: ${brain.profile.domain}
+Learner Stage: Stage ${brain.profile.currentStage}
+Scenario: ${scenario}
+
+Produce a concise post-call review JSON:
+1. "summary": crisp 1-2 sentence summary of what the learner practiced and how they did.
+2. "feedback.praise": 1 brief encouraging observation.
+3. "feedback.upgrades": 1-2 highest-impact upgrades based on what the learner actually said (skip trivial greetings).
+4. "feedback.takeawayPhrase": 1 high-value Silicon Valley phrase from or relevant to the call.
+5. "feedback.followUpHint": short actionable next-step hint in Chinese.`;
+
+      const config = storageService.getConfig();
+      const parsed = await withTimeout(
+        this.runStructuredGenerate<{
+          summary: string;
+          feedback: {
+            praise?: string;
+            upgrades?: Array<{
+              original: string;
+              upgraded: string;
+              why: string;
+              patternTag: string;
+            }>;
+            takeawayPhrase?: {
+              phrase: string;
+              meaning: string;
+              example: string;
+            };
+            followUpHint?: string;
+          };
+        }>(
+          config.preferredTextModel,
+          systemInstruction,
+          `Live Voice Call Transcript (${scenario}):\n${transcriptText}`,
+          reviewSchema,
+          { maxOutputTokens: 700, preferFastModel: true, timeoutMs: 12000 }
+        ),
+        12000,
+        'Live transcript review timeout'
+      );
+
+      const upgrades = (parsed.feedback?.upgrades || [])
+        .slice(0, 2)
+        .filter((u) => Boolean(u && u.original && u.upgraded));
+
+      return {
+        summary: (parsed.summary || '').trim() || cappedLines.slice(-4).join(' | '),
+        feedback: {
+          praise: parsed.feedback?.praise,
+          upgrades,
+          takeawayPhrase: parsed.feedback?.takeawayPhrase?.phrase
+            ? parsed.feedback.takeawayPhrase
+            : undefined,
+          followUpHint: parsed.feedback?.followUpHint,
+        },
+      };
+    } catch {
+      return null;
+    }
+  }
+
   async polishWriting(params: {
     category: PolishCategory;
     draft: string;
@@ -1062,7 +1182,7 @@ class GeminiTextServiceImpl implements IGeminiTextService {
         scenario: 'polish',
         summary: `Demo polish (${params.category})`,
         mistakesLogged: 0,
-        phrasesSaved: demo.suggestedPhrases.length,
+        phrasesSaved: 0,
       });
       return demo;
     }
@@ -1159,7 +1279,7 @@ Rewrite the draft into crisp, natural, high-impact tech English. Provide:
 
     unlockMobileAudio('playback');
 
-    const clean = text.trim();
+    const clean = stripMarkdownForSpeech(text);
     if (!clean) return;
 
     const myGen = ++this.speakGeneration;
@@ -1295,17 +1415,30 @@ Rewrite the draft into crisp, natural, high-impact tech English. Provide:
         if (preferred) utterance.voice = preferred;
       };
 
+      let onVoicesChanged: (() => void) | null = null;
       pickVoice();
-      if (!utterance.voice && synth.onvoiceschanged !== undefined) {
-        const prev = synth.onvoiceschanged;
-        synth.onvoiceschanged = (ev) => {
+      if (!utterance.voice && typeof synth.addEventListener === 'function') {
+        onVoicesChanged = () => {
           pickVoice();
-          if (typeof prev === 'function') prev.call(synth, ev);
+          if (utterance.voice && onVoicesChanged) {
+            synth.removeEventListener('voiceschanged', onVoicesChanged);
+            onVoicesChanged = null;
+          }
         };
+        synth.addEventListener('voiceschanged', onVoicesChanged);
       }
 
       let settled = false;
+      let guardTimer: ReturnType<typeof setTimeout> | null = null;
       const finish = () => {
+        if (guardTimer !== null) {
+          clearTimeout(guardTimer);
+          guardTimer = null;
+        }
+        if (onVoicesChanged && typeof synth.removeEventListener === 'function') {
+          synth.removeEventListener('voiceschanged', onVoicesChanged);
+          onVoicesChanged = null;
+        }
         if (!settled) {
           settled = true;
           resolve();
@@ -1316,7 +1449,7 @@ Rewrite the draft into crisp, natural, high-impact tech English. Provide:
       utterance.onerror = finish;
       // Safety timeout in case mobile Safari drops onend
       const guardMs = Math.min(30000, Math.max(4000, clean.length * 110));
-      setTimeout(finish, guardMs);
+      guardTimer = setTimeout(finish, guardMs);
 
       try {
         synth.resume();

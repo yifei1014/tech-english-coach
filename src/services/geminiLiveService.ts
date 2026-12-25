@@ -9,14 +9,17 @@ import {
 } from '@google/genai';
 import type {
   BrainState,
+  CoachFeedback,
   IGeminiLiveService,
   LiveCallEvents,
+  LiveCallSummary,
   PracticeScenario,
 } from '../types';
 import {
   decodePcm16Base64ToFloat32,
   getSharedAudioContext,
   playConnectChime,
+  resetAudioSession,
   unlockMobileAudio,
 } from './audioUnlock';
 import { geminiTextService } from './geminiTextService';
@@ -61,10 +64,10 @@ async function discoverLiveModels(apiKey: string): Promise<string[]> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 2500);
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
-      { signal: controller.signal }
-    );
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+      headers: { 'x-goog-api-key': apiKey },
+      signal: controller.signal,
+    });
     if (!res.ok) return [];
     const data = (await res.json()) as {
       models?: Array<{
@@ -277,7 +280,9 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
   private activeSources = new Set<AudioBufferSourceNode>();
   private nextPlayTime = 0;
   private coachAudioLevel = 0;
+  private userInputBuffer = '';
   private coachOutputBuffer = '';
+  private hasPendingSession = false;
   private receivedCoachOutput = false;
   private greetingNudgeTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -285,6 +290,19 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
   private coachSpeaking = false;
   private demoLevelTimer: ReturnType<typeof setInterval> | null = null;
   private demoQueue: Promise<void> = Promise.resolve();
+
+  private flushUserInputBuffer(emitFinal = false): void {
+    const clean = this.userInputBuffer.trim();
+    if (!clean) {
+      this.userInputBuffer = '';
+      return;
+    }
+    this.transcriptLines.push(`User: ${clean}`);
+    if (emitFinal) {
+      this.events?.onTranscript('user', clean, true);
+    }
+    this.userInputBuffer = '';
+  }
 
   private clearGreetingNudgeTimer(): void {
     if (this.greetingNudgeTimer !== null) {
@@ -547,24 +565,36 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
 
     if (sc.interrupted) {
       this.clearPlaybackQueue();
+      if (this.coachOutputBuffer.trim()) {
+        const partial = this.coachOutputBuffer.trim();
+        this.transcriptLines.push(`Coach: ${partial} (interrupted)`);
+        this.events?.onTranscript('coach', `${partial} (interrupted)`, true);
+      }
       this.coachOutputBuffer = '';
       this.events?.onStateChange('listening');
     }
 
     const interimUser = sc.interimInputTranscription?.text;
     if (interimUser) {
-      this.events?.onTranscript('user', interimUser, false);
+      const preview = (this.userInputBuffer + interimUser).trim();
+      if (preview) {
+        this.events?.onTranscript('user', preview, false);
+      }
     }
 
     const finalUser = sc.inputTranscription?.text;
     if (finalUser) {
-      this.events?.onTranscript('user', finalUser, true);
-      this.transcriptLines.push(`User: ${finalUser}`);
+      this.userInputBuffer += finalUser;
+      const buffered = this.userInputBuffer.trim();
+      if (buffered) {
+        this.events?.onTranscript('user', buffered, false);
+      }
     }
 
     if (sc.modelTurn?.parts) {
       for (const part of sc.modelTurn.parts) {
         if (part.inlineData?.data) {
+          this.flushUserInputBuffer(true);
           this.receivedCoachOutput = true;
           this.clearGreetingNudgeTimer();
           this.scheduleCoachPcmChunk(part.inlineData.data, part.inlineData.mimeType);
@@ -574,6 +604,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
 
     const outText = sc.outputTranscription?.text;
     if (outText) {
+      this.flushUserInputBuffer(true);
       this.receivedCoachOutput = true;
       this.clearGreetingNudgeTimer();
       this.coachOutputBuffer += outText;
@@ -581,6 +612,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     }
 
     if (sc.turnComplete) {
+      this.flushUserInputBuffer(true);
       if (this.coachOutputBuffer.trim()) {
         this.transcriptLines.push(`Coach: ${this.coachOutputBuffer.trim()}`);
         this.turnsCount += 1;
@@ -703,8 +735,9 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     const attemptConnect = async (model: string, withTools: boolean): Promise<Session> => {
       let isSettingUp = true;
       const bufferedMessages: LiveServerMessage[] = [];
+      let timedOut = false;
 
-      const connectedSession = await ai.live.connect({
+      const connectPromise = ai.live.connect({
         model,
         config: {
           responseModalities: [Modality.AUDIO],
@@ -740,10 +773,49 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
           },
           onclose: (ev) => {
             if (!isSettingUp && this.active && !this.httpVoiceFallback) {
+              this.active = false;
+              this.flushUserInputBuffer(true);
+              if (this.coachOutputBuffer.trim()) {
+                const partial = this.coachOutputBuffer.trim();
+                this.transcriptLines.push(`Coach: ${partial}`);
+                this.events?.onTranscript('coach', partial, true);
+                this.coachOutputBuffer = '';
+              }
+              void this.cleanupResources().finally(() => {
+                resetAudioSession();
+              });
+              this.events?.onAudioLevel(0, 0);
               this.events?.onStateChange('idle', ev?.reason || 'Call ended by server');
             }
           },
         },
+      });
+
+      const connectedSession = await new Promise<Session>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`Live connection timeout on ${model} (10s)`));
+        }, 10000);
+        connectPromise.then(
+          (sess) => {
+            clearTimeout(timer);
+            if (timedOut) {
+              try {
+                sess.close();
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            resolve(sess);
+          },
+          (err) => {
+            clearTimeout(timer);
+            if (!timedOut) {
+              reject(err);
+            }
+          }
+        );
       });
 
       if (!this.active) {
@@ -900,6 +972,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     }
 
     this.active = true;
+    this.hasPendingSession = true;
     this.demoMode = false;
     this.httpVoiceFallback = false;
     this.muted = false;
@@ -908,6 +981,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     this.mistakesLogged = 0;
     this.phrasesSaved = 0;
     this.transcriptLines = [];
+    this.userInputBuffer = '';
     this.coachOutputBuffer = '';
     this.receivedCoachOutput = false;
     this.userSpeaking = false;
@@ -1029,7 +1103,9 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
         params.events.onError(msg);
         params.events.onStateChange('error', msg);
         await this.cleanupResources();
+        resetAudioSession();
         this.active = false;
+        this.hasPendingSession = false;
         this.httpVoiceFallback = false;
       }
     }
@@ -1039,6 +1115,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     const clean = text.trim();
     if (!clean || !this.active) return;
 
+    this.flushUserInputBuffer(true);
     this.events?.onTranscript('user', clean, true);
     this.transcriptLines.push(`User: ${clean}`);
 
@@ -1072,10 +1149,9 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
           const updatedBrain = storageService.getBrain();
           this.brainSnapshot = updatedBrain;
 
-          const addedMistakes = Math.max(
-            res.coachMessage.feedback?.upgrades.length || 0,
-            updatedBrain.mistakes.length - prevMistakes
-          );
+          const addedMistakes = this.demoMode
+            ? 0
+            : Math.max(0, updatedBrain.mistakes.length - prevMistakes);
           if (addedMistakes > 0) {
             this.mistakesLogged += addedMistakes;
             const top = res.coachMessage.feedback?.upgrades[0];
@@ -1089,7 +1165,7 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
           }
           if (
             res.coachMessage.feedback?.takeawayPhrase?.phrase &&
-            updatedBrain.phrasebook.length >= prevPhrases
+            updatedBrain.phrasebook.length > prevPhrases
           ) {
             this.phrasesSaved += 1;
             this.events?.onAutoMemoryEvent({
@@ -1248,46 +1324,106 @@ class GeminiLiveServiceImpl implements IGeminiLiveService {
     }
   }
 
-  async endCall(): Promise<{
-    durationSec: number;
-    turnsCount: number;
-    mistakesLogged: number;
-    phrasesSaved: number;
-    transcriptSummary: string;
-  }> {
+  async endCall(): Promise<LiveCallSummary> {
     const durationSec = this.startedAt
       ? Math.max(1, Math.round((Date.now() - this.startedAt) / 1000))
       : 0;
-    const summary =
-      this.transcriptLines.slice(-6).join(' | ') ||
-      `${this.scenario} live voice practice (${durationSec}s)`;
 
-    const result = {
-      durationSec,
-      turnsCount: this.turnsCount,
-      mistakesLogged: this.mistakesLogged,
-      phrasesSaved: this.phrasesSaved,
-      transcriptSummary: summary,
-    };
+    this.flushUserInputBuffer(true);
+    if (this.coachOutputBuffer.trim()) {
+      const remainingCoach = this.coachOutputBuffer.trim();
+      this.transcriptLines.push(`Coach: ${remainingCoach}`);
+      this.events?.onTranscript('coach', remainingCoach, true);
+      this.coachOutputBuffer = '';
+    }
 
     const wasActive = this.active;
+    const shouldFinalize = (wasActive || this.hasPendingSession) && durationSec > 0;
+    const scenario = this.scenario;
+    const turnsCount = this.turnsCount;
+    const transcriptSnapshot = [...this.transcriptLines];
+
     this.active = false;
+    this.hasPendingSession = false;
     await this.cleanupResources();
+    resetAudioSession();
     this.demoMode = false;
     this.httpVoiceFallback = false;
     this.events?.onAudioLevel(0, 0);
     this.events?.onStateChange('idle');
     this.events = null;
 
-    if (wasActive && durationSec > 0) {
+    let summary =
+      transcriptSnapshot.slice(-6).join(' | ') ||
+      `${scenario} live voice practice (${durationSec}s)`;
+    let feedback: CoachFeedback | undefined;
+
+    if (shouldFinalize && transcriptSnapshot.length >= 2) {
+      const review = await geminiTextService.reviewLiveTranscript(
+        transcriptSnapshot,
+        scenario,
+        storageService.getBrain()
+      );
+      if (review) {
+        if (review.summary) {
+          summary = review.summary;
+        }
+        feedback = review.feedback;
+
+        if (this.mistakesLogged === 0 && review.feedback.upgrades.length > 0) {
+          for (const u of review.feedback.upgrades.slice(0, 2)) {
+            const origTrimmed = (u.original || '').trim();
+            const wordCount = origTrimmed ? origTrimmed.split(/\s+/).length : 0;
+            if (!u.original || !u.upgraded || (wordCount < 2 && origTrimmed.length < 10)) {
+              continue;
+            }
+            await storageService.recordMistake({
+              pattern: u.patternTag || 'Voice Call Upgrade',
+              original: u.original,
+              upgrade: u.upgraded,
+              explanation: u.why || '',
+              scenario,
+            });
+            this.mistakesLogged += 1;
+          }
+          if (review.feedback.takeawayPhrase?.phrase && this.phrasesSaved === 0) {
+            await storageService.savePhrase({
+              phrase: review.feedback.takeawayPhrase.phrase,
+              meaning: review.feedback.takeawayPhrase.meaning || '',
+              example: review.feedback.takeawayPhrase.example || '',
+              scenario,
+            });
+            this.phrasesSaved += 1;
+          }
+        } else if (this.phrasesSaved === 0 && review.feedback.takeawayPhrase?.phrase) {
+          await storageService.savePhrase({
+            phrase: review.feedback.takeawayPhrase.phrase,
+            meaning: review.feedback.takeawayPhrase.meaning || '',
+            example: review.feedback.takeawayPhrase.example || '',
+            scenario,
+          });
+          this.phrasesSaved += 1;
+        }
+      }
+    }
+
+    const result: LiveCallSummary = {
+      durationSec,
+      turnsCount,
+      mistakesLogged: this.mistakesLogged,
+      phrasesSaved: this.phrasesSaved,
+      transcriptSummary: summary,
+      feedback,
+    };
+
+    if (shouldFinalize) {
       await storageService.logSession({
         mode: 'live_call',
-        scenario: this.scenario,
+        scenario,
         summary: `Live voice call (${durationSec}s, ${result.turnsCount} turns): ${summary.slice(0, 120)}`,
         mistakesLogged: result.mistakesLogged,
         phrasesSaved: result.phrasesSaved,
       });
-      await storageService.syncNow();
     }
 
     return result;

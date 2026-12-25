@@ -76,6 +76,19 @@ export function unlockMobileAudio(
   return ctx;
 }
 
+export function resetAudioSession(): void {
+  try {
+    if (typeof navigator !== 'undefined' && 'audioSession' in navigator) {
+      const nav = navigator as NavigatorWithAudioSession;
+      if (nav.audioSession) {
+        nav.audioSession.type = 'auto';
+      }
+    }
+  } catch {
+    // Ignore unsupported audioSession errors
+  }
+}
+
 export function playConnectChime(): void {
   try {
     const ctx = getSharedAudioContext();

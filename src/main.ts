@@ -106,6 +106,7 @@ class CoachApp {
     const brain = await storageService.init();
 
     this.renderShell(brain);
+    this.setupViewportKeyboardHandling();
     this.initViews(brain);
     this.registerSubscriptions();
     this.registerServiceWorker();
@@ -123,6 +124,66 @@ class CoachApp {
         );
       }
     }
+  }
+
+  private setupViewportKeyboardHandling(): void {
+    let baselineHeight = window.innerHeight;
+    let focusSyncTimer: number | null = null;
+
+    const isEditableFocused = (): boolean => {
+      const active = document.activeElement;
+      if (!active) return false;
+      if (active instanceof HTMLTextAreaElement) return !active.readOnly && !active.disabled;
+      if (active instanceof HTMLInputElement) {
+        const nonTextTypes = new Set(['button', 'checkbox', 'radio', 'submit', 'reset', 'file', 'range', 'color']);
+        return !nonTextTypes.has(active.type) && !active.readOnly && !active.disabled;
+      }
+      return active instanceof HTMLElement && active.isContentEditable;
+    };
+
+    const syncViewport = () => {
+      const vv = window.visualViewport;
+      const currentHeight = vv ? vv.height : window.innerHeight;
+      document.documentElement.style.setProperty('--app-height', `${Math.round(currentHeight)}px`);
+
+      const editableFocused = isEditableFocused();
+      if (!editableFocused) {
+        baselineHeight = Math.max(baselineHeight, window.innerHeight, currentHeight);
+      }
+
+      const shrinkFromWindow = vv ? window.innerHeight - vv.height : 0;
+      const shrinkFromBaseline = baselineHeight - currentHeight;
+      const shrink = Math.max(shrinkFromWindow, shrinkFromBaseline);
+      const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+      const keyboardOpen =
+        shrinkFromWindow > 140 || (isTouch && editableFocused && shrink > 140);
+
+      this.shellEl?.classList.toggle('keyboard-open', keyboardOpen);
+    };
+
+    const scheduleSync = () => {
+      if (focusSyncTimer !== null) {
+        window.clearTimeout(focusSyncTimer);
+      }
+      focusSyncTimer = window.setTimeout(() => {
+        focusSyncTimer = null;
+        syncViewport();
+      }, 60);
+    };
+
+    syncViewport();
+
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', syncViewport);
+      window.visualViewport.addEventListener('scroll', syncViewport);
+    }
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener('orientationchange', () => {
+      baselineHeight = window.innerHeight;
+      scheduleSync();
+    });
+    document.addEventListener('focusin', scheduleSync);
+    document.addEventListener('focusout', scheduleSync);
   }
 
   private renderShell(brain: BrainState): void {

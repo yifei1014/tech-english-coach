@@ -1,7 +1,8 @@
 import { playConnectChime, unlockMobileAudio } from '../services/audioUnlock';
 import { geminiLiveService } from '../services/geminiLiveService';
+import { geminiTextService } from '../services/geminiTextService';
 import { storageService } from '../services/storageService';
-import type { LiveConnectionState, PracticeScenario } from '../types';
+import type { CoachFeedback, LiveConnectionState, PracticeScenario } from '../types';
 
 interface SubtitleEntry {
   id: string;
@@ -49,7 +50,6 @@ export class LiveCallOverlay {
   private elapsedSec = 0;
   private timerInterval: number | null = null;
   private rafId: number | null = null;
-  private autoCloseTimeout: number | null = null;
 
   private targetUserLevel = 0;
   private targetCoachLevel = 0;
@@ -107,6 +107,7 @@ export class LiveCallOverlay {
         brain,
         events: {
           onStateChange: (state, detail) => {
+            if (this.isEnding) return;
             this.connectionState = state;
             this.stateDetail = detail || '';
             this.updateStateDisplay();
@@ -221,6 +222,18 @@ export class LiveCallOverlay {
 
     const inlineForm = overlay.querySelector<HTMLFormElement>('#form-live-inline');
     const inlineInput = overlay.querySelector<HTMLInputElement>('#input-live-inline-text');
+
+    inlineInput?.addEventListener('focus', () => {
+      this.rootEl?.classList.add('keyboard-open');
+    });
+    inlineInput?.addEventListener('blur', () => {
+      window.setTimeout(() => {
+        if (document.activeElement !== inlineInput) {
+          this.rootEl?.classList.remove('keyboard-open');
+        }
+      }, 80);
+    });
+
     inlineForm?.addEventListener('submit', (e) => {
       e.preventDefault();
       if (!inlineInput) return;
@@ -434,10 +447,15 @@ export class LiveCallOverlay {
     if (this.isEnding) return;
     this.isEnding = true;
 
+    if (this.stateEl) {
+      this.stateEl.textContent = '正在整理通话复盘与升级表达…';
+    }
     if (this.hangupBtnEl) {
       this.hangupBtnEl.disabled = true;
-      this.hangupBtnEl.textContent = '正在存档...';
+      this.hangupBtnEl.textContent = '整理复盘中...';
     }
+    if (this.muteBtnEl) this.muteBtnEl.disabled = true;
+    if (this.ccBtnEl) this.ccBtnEl.disabled = true;
 
     if (this.timerInterval !== null) {
       window.clearInterval(this.timerInterval);
@@ -448,7 +466,14 @@ export class LiveCallOverlay {
       this.rafId = null;
     }
 
-    let summary = {
+    let summary: {
+      durationSec: number;
+      turnsCount: number;
+      mistakesLogged: number;
+      phrasesSaved: number;
+      transcriptSummary: string;
+      feedback?: CoachFeedback;
+    } = {
       durationSec: this.elapsedSec,
       turnsCount: this.subtitles.filter((s) => s.speaker === 'user').length,
       mistakesLogged: 0,
@@ -464,7 +489,7 @@ export class LiveCallOverlay {
 
     const finalDuration = Math.max(summary.durationSec || 0, this.elapsedSec);
 
-    // Append Live Call summary message into chat stream
+    // Append Live Call summary message into chat stream (with structured feedback if extracted)
     await storageService.updateBrain((draft) => {
       draft.chatHistory.push({
         id: `live-summary-${Date.now()}`,
@@ -474,6 +499,7 @@ export class LiveCallOverlay {
         timestamp: new Date().toISOString(),
         durationSec: finalDuration,
         scenario: this.currentScenario,
+        ...(summary.feedback ? { feedback: summary.feedback } : {}),
       });
     });
 
@@ -485,7 +511,14 @@ export class LiveCallOverlay {
           ? '已保存本地档案'
           : '已存档（待联网同步）';
 
-    this.showSummarySheet(finalDuration, summary.mistakesLogged, summary.phrasesSaved, syncLabel, summary.transcriptSummary);
+    this.showSummarySheet(
+      finalDuration,
+      summary.mistakesLogged,
+      summary.phrasesSaved,
+      syncLabel,
+      summary.transcriptSummary,
+      summary.feedback
+    );
   }
 
   private showSummarySheet(
@@ -493,7 +526,8 @@ export class LiveCallOverlay {
     mistakesLogged: number,
     phrasesSaved: number,
     syncLabel: string,
-    transcriptSummary: string
+    transcriptSummary: string,
+    feedback?: CoachFeedback
   ): void {
     if (!this.rootEl) {
       this.cleanupAndClose();
@@ -510,12 +544,64 @@ export class LiveCallOverlay {
       this.stateEl.textContent = `通话已结束 · ${syncLabel}`;
     }
 
+    const praiseHtml = feedback?.praise
+      ? `<div class="live-summary-praise">👍 ${escapeHtml(feedback.praise)}</div>`
+      : '';
+
+    const upgradesHtml =
+      feedback?.upgrades && feedback.upgrades.length > 0
+        ? `
+          <div>
+            <div class="live-summary-section-title">✨ 本次通话升级表达 (${feedback.upgrades.length})</div>
+            <div class="live-summary-upgrades">
+              ${feedback.upgrades
+                .map(
+                  (u) => `
+                <div class="live-summary-upgrade">
+                  ${u.original ? `<div class="live-summary-upgrade__orig">原话：${escapeHtml(u.original)}</div>` : ''}
+                  <div class="live-summary-upgrade__better-row">
+                    <div class="live-summary-upgrade__better">→ ${escapeHtml(u.upgraded)}</div>
+                    <button
+                      class="live-summary-speak-btn"
+                      data-summary-speak="${escapeHtml(u.upgraded)}"
+                      type="button"
+                      aria-label="朗读升级表达"
+                    >🔊</button>
+                  </div>
+                  ${u.why ? `<div class="live-summary-upgrade__why">${escapeHtml(u.why)}</div>` : ''}
+                </div>
+              `
+                )
+                .join('')}
+            </div>
+          </div>
+        `
+        : '';
+
+    const takeawayHtml = feedback?.takeawayPhrase?.phrase
+      ? `
+        <div class="live-summary-takeaway">
+          <div class="live-summary-takeaway__head">
+            <span class="live-summary-takeaway__phrase">⭐ ${escapeHtml(feedback.takeawayPhrase.phrase)}</span>
+            <button
+              class="live-summary-speak-btn"
+              data-summary-speak="${escapeHtml(feedback.takeawayPhrase.example || feedback.takeawayPhrase.phrase)}"
+              type="button"
+              aria-label="朗读核心金句"
+            >🔊 跟读</button>
+          </div>
+          ${feedback.takeawayPhrase.meaning ? `<div style="font-size: 0.76rem; color: #faf8f5;">${escapeHtml(feedback.takeawayPhrase.meaning)}</div>` : ''}
+          ${feedback.takeawayPhrase.example ? `<div style="font-size: 0.72rem; color: #94a3b8;">例句：${escapeHtml(feedback.takeawayPhrase.example)}</div>` : ''}
+        </div>
+      `
+      : '';
+
     if (stageEl) {
       stageEl.innerHTML = `
         <div class="live-summary-sheet">
           <div>
-            <div style="font-size: 1rem; font-weight: 700; color: #faf8f5;">通话已自动复盘存档</div>
-            <div style="font-size: 0.78rem; color: #2bb68d; margin-top: 3px;">${escapeHtml(syncLabel)} · 3 秒后自动返回</div>
+            <div style="font-size: 1rem; font-weight: 700; color: #faf8f5;">通话复盘报告</div>
+            <div style="font-size: 0.78rem; color: #2bb68d; margin-top: 3px;">${escapeHtml(syncLabel)}</div>
           </div>
           <div class="live-summary-grid">
             <div class="live-summary-stat">
@@ -531,29 +617,35 @@ export class LiveCallOverlay {
               <div class="live-summary-stat__label">收入句库</div>
             </div>
           </div>
+          ${praiseHtml}
           <div style="font-size: 0.8125rem; color: #cbd5e1; line-height: 1.5;">
             ${escapeHtml(transcriptSummary)}
           </div>
+          ${upgradesHtml}
+          ${takeawayHtml}
           <button id="btn-live-summary-close" class="btn btn--primary btn--full" type="button">
-            返回对练舱
+            完成并返回
           </button>
         </div>
       `;
 
+      stageEl.querySelectorAll<HTMLButtonElement>('[data-summary-speak]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const text = btn.dataset.summarySpeak || '';
+          if (!text) return;
+          unlockMobileAudio('playback');
+          void geminiTextService.speakText(text).catch((err) => {
+            this.onToast(err instanceof Error ? err.message : '播放失败');
+          });
+        });
+      });
+
       const closeBtn = stageEl.querySelector<HTMLButtonElement>('#btn-live-summary-close');
       closeBtn?.addEventListener('click', () => this.cleanupAndClose());
     }
-
-    this.autoCloseTimeout = window.setTimeout(() => {
-      this.cleanupAndClose();
-    }, 3000);
   }
 
   private cleanupAndClose(): void {
-    if (this.autoCloseTimeout !== null) {
-      window.clearTimeout(this.autoCloseTimeout);
-      this.autoCloseTimeout = null;
-    }
     if (this.timerInterval !== null) {
       window.clearInterval(this.timerInterval);
       this.timerInterval = null;

@@ -1,3 +1,4 @@
+import { unlockMobileAudio } from '../services/audioUnlock';
 import { geminiTextService } from '../services/geminiTextService';
 import { storageService } from '../services/storageService';
 import type { BrainState, PolishCategory, PolishResult } from '../types';
@@ -30,6 +31,10 @@ const SAMPLE_PROMPTS: Array<{ category: PolishCategory; label: string; draft: st
   },
 ];
 
+function normalizeText(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -47,7 +52,6 @@ export class PolishView {
   private contextNote = '';
   private isPolishing = false;
   private result: PolishResult | null = null;
-  private savedPhrases = new Set<string>();
 
   constructor(options: {
     container: HTMLElement;
@@ -124,11 +128,14 @@ export class PolishView {
     `;
 
     this.bindEvents(brain);
-    this.renderResults();
+    this.renderResults(brain);
   }
 
-  update(_brain: BrainState): void {
-    // Preserve active draft/results when background sync updates brain
+  update(brain: BrainState): void {
+    // Preserve active draft/context inputs while refreshing saved button states in results
+    if (this.result) {
+      this.renderResults(brain);
+    }
   }
 
   private bindEvents(_brain: BrainState): void {
@@ -199,7 +206,7 @@ export class PolishView {
         contextNote: this.contextNote.trim() || undefined,
         brain: storageService.getBrain(),
       });
-      this.renderResults();
+      this.renderResults(storageService.getBrain());
     } catch (err) {
       this.onToast(err instanceof Error ? err.message : '润色失败，请重试');
     } finally {
@@ -211,7 +218,7 @@ export class PolishView {
     }
   }
 
-  private renderResults(): void {
+  private renderResults(brain?: BrainState): void {
     const area = this.container.querySelector<HTMLElement>('#polish-results-area');
     if (!area) return;
 
@@ -221,6 +228,10 @@ export class PolishView {
     }
 
     const r = this.result;
+    const currentBrain = brain ?? storageService.getBrain();
+    const savedPhraseSet = new Set(currentBrain.phrasebook.map((p) => normalizeText(p.phrase)));
+    const savedMistakeUpgradeSet = new Set(currentBrain.mistakes.map((m) => normalizeText(m.upgrade)));
+    const savedMistakeOriginalSet = new Set(currentBrain.mistakes.map((m) => normalizeText(m.original)));
 
     area.innerHTML = `
       <section class="card">
@@ -242,7 +253,10 @@ export class PolishView {
           <div>
             <div class="card__title">备选语气 · ${escapeHtml(r.alternativeLabel || '替代版本')}</div>
           </div>
-          <button id="btn-polish-copy-alt" class="btn btn--secondary btn--compact" type="button">复制</button>
+          <div style="display: flex; gap: 6px;">
+            <button id="btn-polish-speak-alt" class="btn btn--ghost btn--compact" type="button">🔊 试听</button>
+            <button id="btn-polish-copy-alt" class="btn btn--secondary btn--compact" type="button">复制</button>
+          </div>
         </div>
         <div class="polish-output-text">${escapeHtml(r.alternative)}</div>
       </section>
@@ -253,17 +267,31 @@ export class PolishView {
         <section class="card" style="display: flex; flex-direction: column; gap: 8px;">
           <div class="card__title">提分拆解</div>
           ${r.notes
-            .map(
-              (n) => `
-            <div class="polish-note-row">
-              <div class="polish-note-row__diff">
-                <span class="polish-note-row__before">${escapeHtml(n.before)}</span>
-                <span class="polish-note-row__after">→ ${escapeHtml(n.after)}</span>
-              </div>
-              <div class="polish-note-row__reason">${escapeHtml(n.reason)}</div>
-            </div>
-          `
-            )
+            .map((n, idx) => {
+              const normAfter = normalizeText(n.after);
+              const normBefore = normalizeText(n.before);
+              const isMistakeSaved = Boolean(
+                (normAfter && savedMistakeUpgradeSet.has(normAfter)) ||
+                  (normBefore && savedMistakeOriginalSet.has(normBefore))
+              );
+              return `
+                <div class="polish-note-row">
+                  <div class="polish-note-row__diff">
+                    <span class="polish-note-row__before">${escapeHtml(n.before)}</span>
+                    <span class="polish-note-row__after">→ ${escapeHtml(n.after)}</span>
+                  </div>
+                  <div class="polish-note-row__reason">${escapeHtml(n.reason)}</div>
+                  <div class="polish-note-row__actions">
+                    <button
+                      id="btn-polish-save-mistake-${idx}"
+                      class="mini-action-btn ${isMistakeSaved ? 'is-saved' : ''}"
+                      data-note-idx="${idx}"
+                      type="button"
+                    >${isMistakeSaved ? '✓ 已记入错题' : '+ 记入错题'}</button>
+                  </div>
+                </div>
+              `;
+            })
             .join('')}
         </section>
       `
@@ -277,7 +305,7 @@ export class PolishView {
           <div class="card__title">可复用高频短语</div>
           ${r.suggestedPhrases
             .map((p, idx) => {
-              const saved = this.savedPhrases.has(p.phrase.toLowerCase());
+              const saved = savedPhraseSet.has(normalizeText(p.phrase));
               return `
                 <div class="phrase-row">
                   <div class="phrase-row__head">
@@ -308,8 +336,44 @@ export class PolishView {
       void this.copyText(r.alternative, '已复制备选版本');
     });
     area.querySelector('#btn-polish-speak-primary')?.addEventListener('click', () => {
+      unlockMobileAudio('playback');
       void geminiTextService.speakText(r.primary).catch((err) => {
         this.onToast(err instanceof Error ? err.message : '播放失败');
+      });
+    });
+    area.querySelector('#btn-polish-speak-alt')?.addEventListener('click', () => {
+      unlockMobileAudio('playback');
+      void geminiTextService.speakText(r.alternative).catch((err) => {
+        this.onToast(err instanceof Error ? err.message : '播放失败');
+      });
+    });
+
+    area.querySelectorAll<HTMLButtonElement>('[data-note-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.noteIdx);
+        const note = r.notes[idx];
+        if (!note) return;
+        const normAfter = normalizeText(note.after);
+        const normBefore = normalizeText(note.before);
+        const alreadySaved = storageService
+          .getBrain()
+          .mistakes.some(
+            (m) =>
+              (normAfter && normalizeText(m.upgrade) === normAfter) ||
+              (normBefore && normalizeText(m.original) === normBefore)
+          );
+        if (alreadySaved) return;
+        btn.classList.add('is-saved');
+        btn.textContent = '✓ 已记入错题';
+        void storageService
+          .recordMistake({
+            pattern: `Writing Polish (${this.category})`,
+            original: note.before,
+            upgrade: note.after,
+            explanation: note.reason,
+            scenario: 'polish',
+          })
+          .then(() => this.onToast('已记入错题档案'));
       });
     });
 
@@ -318,9 +382,11 @@ export class PolishView {
         const idx = Number(btn.dataset.phraseIdx);
         const item = r.suggestedPhrases[idx];
         if (!item) return;
-        const key = item.phrase.toLowerCase();
-        if (this.savedPhrases.has(key)) return;
-        this.savedPhrases.add(key);
+        const normPhrase = normalizeText(item.phrase);
+        const alreadySaved = storageService
+          .getBrain()
+          .phrasebook.some((p) => normalizeText(p.phrase) === normPhrase);
+        if (alreadySaved) return;
         btn.classList.add('is-saved');
         btn.textContent = '✓ 已存';
         void storageService
